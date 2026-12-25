@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DB } from '../js/db.js';
+import { parseFirebaseConfig } from '../js/firebase-sync.js';
+import { SharedStore } from '../js/shared-store.js';
+import { readSprintFile, writeSprintFile } from '../js/sprint-data.js';
+
+const project = { projectId: 'demo-sprintsaver' };
+const fixture = (id = 'one') => ({
+  sprint: { id, name: 'Test sprint', start: '2026-01-01', end: '2026-01-14', budget: 100, allocations: [] },
+  categories: [], expenses: [], currency: 'INR', archives: {},
+});
+const expense = (sprintId, amount) => ({
+  id: 'expense-1', sprintId, date: '2026-01-02', amount, categoryId: null, unplanned: true,
+  title: 'Test', author: { id: 'device-owner', name: 'Alex', emoji: '⭐' },
+});
+
+function storage(t, data) {
+  const rows = new Map([[`current:${project.projectId}`, { key: `current:${project.projectId}`, data, device: 'device-owner' }]]);
+  const history = [];
+  t.mock.method(DB, 'all', async () => [...rows.values()]);
+  t.mock.method(DB, 'put', async (_, row) => { rows.set(row.key, row); });
+  t.mock.method(DB, 'commitSync', async (saved, keys, backup) => {
+    saved.forEach((row) => rows.set(row.key, row));
+    keys.forEach((key) => rows.delete(key));
+    if (backup) history.push(backup);
+  });
+  return { rows, history };
+}
+
+test('a failed upload stays on the device; retry coalesces edits to one write', async (t) => {
+  const current = fixture();
+  const { rows } = storage(t, current);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 2));
+  await store.queue('one', 'expense-1', expense('one', 9));
+  const reopened = new SharedStore(project);
+  await reopened.loadLocal();
+  assert.equal(reopened.active.expenses[0].amount, 9);
+  const writes = [];
+  reopened.client = {
+    uid: 'device-owner', load: async () => current,
+    saveExpenses: async (sprint, changes) => {
+      writes.push({ id: sprint.id, changes });
+      if (writes.length === 1) throw new Error('Offline');
+      return { ...current, expenses: [expense('one', 9)], archives: {} };
+    },
+  };
+  await reopened.refresh();
+  await assert.rejects(reopened.flush(), /Offline/);
+  assert.equal(rows.size, 3);
+  await reopened.flush();
+  assert.equal(writes[1].id, 'one');
+  assert.equal(writes[1].changes.length, 1);
+  assert.equal(writes[1].changes[0].expense.amount, 9);
+  assert.equal(rows.size, 1);
+});
+
+test('viewing a new sprint keeps the final archive and recovers unsynced edits separately', async (t) => {
+  const old = fixture();
+  const { history } = storage(t, old);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 30));
+  const archive = { ...old, expenses: [expense('one', 10)] };
+  const next = { ...fixture('two'), archives: { one: { expiresAt: Date.now() + 10000 } } };
+  let archiveReads = 0;
+  store.client = { load: async () => next, loadArchive: async () => { archiveReads++; return archive; } };
+  await store.refresh();
+  assert.equal(archiveReads, 0);
+  assert.equal(store.active.sprint.id, 'one');
+  await store.viewNew();
+  assert.equal(archiveReads, 1);
+  assert.equal(store.active.sprint.id, 'two');
+  assert.equal(history.find((s) => s.sprint.id === 'one').expenses[0].amount, 10);
+  assert.equal(history.find((s) => s.sprint.id !== 'one').expenses[0].amount, 30);
+  assert.equal(store.pending.length, 0);
+});
+
+test('a running sprint blocks replacement; closed and naturally expired sprints allow it', async (t) => {
+  for (const [sprint, expected] of [
+    [{ id: 'open', name: 'Open', start: '2026-12-01', end: null, budget: 100, allocations: [] }, false],
+    [{ id: 'future', name: 'Future', start: '2026-12-01', end: '2099-12-31', budget: 100, allocations: [] }, false],
+    [{ id: 'closed', name: 'Closed', start: '2026-12-01', end: '2026-12-24', budget: 100, allocations: [] }, true],
+    [{ id: 'manual', name: 'Manual', start: '2026-12-01', end: '2026-12-31', endedManually: true, budget: 100, allocations: [] }, true],
+  ]) {
+    const data = { sprint, categories: [], expenses: [], currency: 'INR', archives: {} };
+    const store = new SharedStore(project);
+    store.cached = data;
+    assert.equal(store.canStartNew(), expected, sprint.name);
+  }
+});
+
+test('queued expenses outside a changed plan stay local and do not trigger a write', async (t) => {
+  const old = fixture();
+  const { history } = storage(t, old);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 30));
+  store.client = {
+    uid: 'device-owner',
+    load: async () => ({ ...old, sprint: { ...old.sprint, start: '2026-01-03' } }),
+    saveExpenses: t.mock.fn(),
+  };
+  await store.refresh();
+  await assert.rejects(store.flush(), /dates changed/);
+  assert.equal(store.client.saveExpenses.mock.callCount(), 0);
+  await store.keepPendingLocally();
+  assert.equal(history[0].sprint.start, '2026-01-02');
+});
+
+test('sprint history only carries its own data and rejects unrelated entries', () => {
+  const data = { ...fixture(), expenses: [expense('one', 10)], settings: { apiKey: 'should-not-travel' } };
+  const serialized = JSON.stringify(writeSprintFile(data));
+  assert.doesNotMatch(serialized, /apiKey|archives/);
+  assert.equal(readSprintFile(JSON.parse(serialized)).expenses[0].author.name, 'Alex');
+  assert.throws(() => writeSprintFile({ ...data, expenses: [expense('other', 10)] }), /Invalid/);
+  assert.throws(() => parseFirebaseConfig('{"private_key":"not-a-key"}'), /service-account/);
+  assert.equal(parseFirebaseConfig(JSON.stringify({
+    apiKey: 'A'.repeat(39), projectId: 'demo-sprintsaver', appId: '1:123456:web:abcdef',
+    databaseURL: 'https://demo-sprintsaver-default-rtdb.firebaseio.com',
+  })).databaseURL, 'https://demo-sprintsaver-default-rtdb.firebaseio.com');
+});

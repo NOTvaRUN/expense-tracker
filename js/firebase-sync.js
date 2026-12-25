@@ -1,0 +1,132 @@
+import { MAX_SHARED_EXPENSES, RETENTION_MS, validateSprintData } from './sprint-data.js';
+
+const SDK = 'https://www.gstatic.com/firebasejs/12.5.0/';
+
+export function parseFirebaseConfig(input) {
+  let value;
+  try { value = JSON.parse(input); } catch { throw new Error('Paste the Firebase web app configuration as JSON, not JavaScript.'); }
+  const { apiKey, projectId, appId, databaseURL } = value ?? {};
+  if (value?.private_key || value?.client_email || typeof apiKey !== 'string' || !/^[\w-]{25,80}$/.test(apiKey)
+    || typeof projectId !== 'string' || !/^[a-z][a-z0-9-]{4,29}$/.test(projectId)
+    || typeof appId !== 'string' || !/^\d+:\d+:web:[a-f\d]+$/i.test(appId)) {
+    throw new Error('Enter the web app apiKey, projectId and appId only. Never use a service-account key.');
+  }
+  if (databaseURL !== undefined && (typeof databaseURL !== 'string'
+    || !/^https:\/\/[a-z0-9.-]+(?:\.[a-z]+)?(?:\.firebaseio\.com|\.firebasedatabase\.app)$/i.test(databaseURL))) {
+    throw new Error('databaseURL must be a Firebase Realtime Database HTTPS URL.');
+  }
+  return { apiKey, projectId, appId, ...(databaseURL ? { databaseURL } : {}) };
+}
+
+export async function connectFirebase(config, emulator) {
+  const [app, auth, fs, rtdb] = await Promise.all([
+    import(`${SDK}firebase-app.js`), import(`${SDK}firebase-auth.js`), import(`${SDK}firebase-firestore-lite.js`),
+    import(`${SDK}firebase-database.js`),
+  ]);
+  const firebase = app.initializeApp(config, config.projectId);
+  const authClient = auth.getAuth(firebase);
+  const db = fs.getFirestore(firebase);
+  const realtime = rtdb.getDatabase(firebase, config.databaseURL || `https://${config.projectId}-default-rtdb.firebaseio.com`);
+  if (emulator) {
+    auth.connectAuthEmulator(authClient, 'http://127.0.0.1:9099', { disableWarnings: true });
+    fs.connectFirestoreEmulator(db, '127.0.0.1', 8080);
+  }
+  await authClient.authStateReady();
+  const user = authClient.currentUser || (await auth.signInAnonymously(authClient)).user;
+  const current = fs.doc(db, 'shared', 'current');
+  const archive = (id) => fs.doc(db, 'sprintArchives', id);
+  const changeRef = rtdb.ref(realtime, 'sprintChanges/current');
+
+  const read = (snapshot) => {
+    if (!snapshot.exists()) return null;
+    const { sprint, categories, currency, owners, archives: index = {} } = snapshot.data();
+    const archives = Object.fromEntries(Object.entries(index).map(([id, entry]) => [
+      id, { name: entry.name, end: entry.end, endedManually: entry.endedManually, expiresAt: entry.archivedAt.toMillis() + RETENTION_MS },
+    ]));
+    const expenses = Object.entries(owners).flatMap(([device, entries]) =>
+      Object.values(entries).map((e) => ({ ...e, author: { ...e.author, id: device } })));
+    return { ...validateSprintData({ sprint, categories, expenses, currency }), archives };
+  };
+
+  return {
+    uid: user.uid,
+    subscribeChanges(onChange) {
+      return rtdb.onValue(changeRef, (snapshot) => {
+        onChange(snapshot.exists() ? snapshot.val() : null);
+      }, (err) => onChange({ error: err.code || err.message }));
+    },
+    async publishChange(sprintId) {
+      await rtdb.runTransaction(changeRef, (before) => {
+        if (before && before.sprintId === sprintId && before.actor === user.uid) {
+          return { ...before, revision: (before.revision || 0) + 1, changedAt: Date.now() };
+        }
+        return { revision: (before?.revision || 0) + 1, sprintId, actor: user.uid, changedAt: Date.now() };
+      });
+    },
+    async load() { return read(await fs.getDoc(current)); },
+    async loadArchive(id) {
+      const data = read(await fs.getDoc(archive(id)));
+      if (!data) throw new Error('This shared archive is no longer available.');
+      return data;
+    },
+    async saveExpenses(sprint, changes) {
+      const fields = ['writeSprintId', sprint.id, 'writeStart', sprint.start, 'writeEnd', sprint.end];
+      for (const { id, expense } of changes) {
+        const value = expense ? { ...expense, author: { name: expense.author.name, emoji: expense.author.emoji } } : fs.deleteField();
+        fields.push(new fs.FieldPath('owners', user.uid, id), value);
+      }
+      await fs.updateDoc(current, ...fields);
+      const server = read(await fs.getDoc(current));
+      if (!server || server.sprint.id !== sprint.id) throw new Error('Firestore did not confirm the saved expense changes.');
+      await this.publishChange(sprint.id);
+      return server;
+    },
+    async saveSprint(data, expectedId) {
+      const clean = validateSprintData({ ...data, expenses: [] });
+      checkSharedCapacity(clean);
+      const result = await fs.runTransaction(db, async (tx) => {
+        const snapshot = await tx.get(current);
+        const before = read(snapshot);
+        if ((before?.sprint.id ?? null) !== expectedId) throw new Error('The shared sprint changed. Sync before making changes.');
+        const { sprint, categories, currency } = clean;
+        if (before && before.currency !== currency) throw new Error('Use the shared workspace currency.');
+        const same = before?.sprint.id === sprint.id;
+        if (same) {
+          const expenses = before.expenses;
+          validateSprintData({ ...clean, expenses });
+          checkSharedCapacity({ ...clean, expenses });
+          tx.update(current, { sprint, categories, writeSprintId: sprint.id, writeStart: sprint.start, writeEnd: sprint.end });
+          return { current: { ...clean, expenses, archives: before.archives } };
+        }
+        if (before && (!before.sprint.end || before.sprint.end >= sprint.start)) {
+          throw new Error('End the previous shared sprint before starting a new one, and choose a later start date.');
+        }
+        const index = { ...snapshot.data()?.archives };
+        const archives = { ...before?.archives };
+        if (before) {
+          const { sprint: oldSprint, categories: oldCategories, owners } = snapshot.data();
+          tx.set(archive(oldSprint.id), { sprint: oldSprint, categories: oldCategories, owners, currency, archivedAt: fs.serverTimestamp() });
+          const details = { name: oldSprint.name, end: oldSprint.end, endedManually: oldSprint.endedManually === true };
+          index[oldSprint.id] = { ...details, archivedAt: fs.serverTimestamp() };
+          archives[oldSprint.id] = { ...details, expiresAt: Date.now() + RETENTION_MS };
+        }
+        tx.set(current, { sprint, categories, currency, archives: index, owners: {},
+          writeSprintId: sprint.id, writeStart: sprint.start, writeEnd: sprint.end });
+        return { current: { ...clean, archives }, previous: before };
+      });
+      const server = read(await fs.getDoc(current));
+      if (!server || server.sprint.id !== clean.sprint.id) throw new Error('Firestore did not confirm the sprint update.');
+      await this.publishChange(clean.sprint.id);
+      return { ...result, current: server };
+    },
+    async removeExpired(id) {
+      await fs.writeBatch(db).delete(archive(id)).update(current, new fs.FieldPath('archives', id), fs.deleteField()).commit();
+    },
+  };
+}
+
+export function checkSharedCapacity(data) {
+  if (data.expenses.length > MAX_SHARED_EXPENSES || new Blob([JSON.stringify(data)]).size > 750_000) {
+    throw new Error(`This shared sprint has reached its storage limit (${MAX_SHARED_EXPENSES} expenses or 750 KB).`);
+  }
+}

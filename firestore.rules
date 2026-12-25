@@ -1,0 +1,80 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function member() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/members/$(request.auth.uid));
+    }
+    function owner() {
+      return member() && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.role == 'owner';
+    }
+    function current() {
+      return /databases/$(database)/documents/shared/current;
+    }
+    function archived(id) {
+      return /databases/$(database)/documents/sprintArchives/$(id);
+    }
+    function validCurrent() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['sprint', 'categories', 'owners', 'currency', 'archives', 'writeSprintId', 'writeStart', 'writeEnd'])
+        && data.sprint is map && data.sprint.id is string && data.sprint.id == data.writeSprintId
+        && data.sprint.start is string && data.sprint.start == data.writeStart && data.sprint.end == data.writeEnd
+        && data.categories is list && data.categories.size() <= 200
+        && data.currency is string && data.currency.matches('^[A-Z]{3}$')
+        && data.archives is map && data.owners is map;
+    }
+    function ownExpenses() {
+      let data = request.resource.data;
+      let uid = request.auth.uid;
+      return data.diff(resource.data).affectedKeys().hasOnly(['owners', 'writeSprintId', 'writeStart', 'writeEnd'])
+        && data.owners.diff(resource.data.owners).affectedKeys().hasOnly([uid])
+        && data.owners.get(uid, {}) is map && data.owners.get(uid, {}).size() <= 1000
+        && data.writeSprintId == resource.data.writeSprintId
+        && data.writeStart == resource.data.writeStart
+        && data.writeEnd == resource.data.writeEnd;
+    }
+    function ownerUpdate() {
+      let data = request.resource.data;
+      let before = resource.data;
+      return data.currency == before.currency && (
+        (data.sprint.id == before.sprint.id && data.owners == before.owners && data.archives == before.archives)
+        ||
+        (data.sprint.id != before.sprint.id && data.owners.size() == 0
+          && !exists(archived(before.sprint.id)) && existsAfter(archived(before.sprint.id))
+          && data.archives.diff(before.archives).affectedKeys().hasOnly([before.sprint.id])
+          && data.archives[before.sprint.id] == {
+            'name': before.sprint.name,
+            'end': before.sprint.end,
+            'endedManually': before.sprint.get('endedManually', false),
+            'archivedAt': request.time
+          }
+          && before.sprint.end is string && before.sprint.end < data.sprint.start)
+        ||
+        (data.diff(before).affectedKeys().hasOnly(['archives'])
+          && data.archives.diff(before.archives).addedKeys().size() == 0
+          && data.archives.diff(before.archives).changedKeys().size() == 0)
+      );
+    }
+    match /shared/current {
+      allow get: if member();
+      allow create: if owner() && validCurrent() && request.resource.data.owners.size() == 0
+        && request.resource.data.archives.size() == 0;
+      allow update: if member() && validCurrent() && (ownExpenses() || (owner() && ownerUpdate()));
+    }
+    match /sprintArchives/{id} {
+      function expired() { return request.time >= resource.data.archivedAt + duration.value(30, 'd'); }
+      allow get: if member() && !expired();
+      allow create: if owner()
+        && id == get(current()).data.sprint.id && getAfter(current()).data.sprint.id != id
+        && request.resource.data == {
+          'sprint': get(current()).data.sprint,
+          'categories': get(current()).data.categories,
+          'owners': get(current()).data.owners,
+          'currency': get(current()).data.currency,
+          'archivedAt': request.time
+        };
+      allow delete: if owner() && expired();
+    }
+    // Member records are managed only by the project owner in the Firebase console.
+  }
+}

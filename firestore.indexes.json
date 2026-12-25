@@ -1,0 +1,10 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    { "collectionGroup": "shared", "fieldPath": "owners", "indexes": [] },
+    { "collectionGroup": "shared", "fieldPath": "archives", "indexes": [] },
+    { "collectionGroup": "shared", "fieldPath": "categories", "indexes": [] },
+    { "collectionGroup": "sprintArchives", "fieldPath": "owners", "indexes": [] },
+    { "collectionGroup": "sprintArchives", "fieldPath": "categories", "indexes": [] }
+  ]
+}

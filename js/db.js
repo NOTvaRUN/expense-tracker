@@ -1,7 +1,7 @@
 const DB_NAME = 'sprintsaver-db';
 // Bump only when the schema changes, and add a new `if (oldVersion < N)` step in upgrade().
 // Never delete stores in a migration — that is what keeps user data safe across app updates.
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORES = ['categories', 'sprints', 'expenses', 'meta'];
 
 let dbPromise = null;
@@ -13,6 +13,7 @@ function upgrade(db, oldVersion) {
     db.createObjectStore('expenses', { keyPath: 'id' }).createIndex('sprintId', 'sprintId');
     db.createObjectStore('meta', { keyPath: 'key' });
   }
+  if (oldVersion < 2) db.createObjectStore('sync', { keyPath: 'key' });
 }
 
 export function openDB() {
@@ -85,6 +86,21 @@ export const DB = {
   setMeta(key, value) {
     return this.put('meta', { key, value });
   },
+  async commitSync(rows, keys = [], history = null) {
+    const db = await openDB();
+    const tx = db.transaction(history ? ['sync', 'categories', 'sprints', 'expenses'] : ['sync'], 'readwrite');
+    const sync = tx.objectStore('sync');
+    rows.forEach((row) => sync.put(row));
+    keys.forEach((key) => sync.delete(key));
+    if (history) saveHistory(tx, history);
+    await completed(tx);
+  },
+  async addSprintHistory(history, newOnly = true) {
+    const db = await openDB();
+    const tx = db.transaction(['categories', 'sprints', 'expenses'], 'readwrite');
+    saveHistory(tx, history, newOnly);
+    await completed(tx);
+  },
   async exportAll() {
     const [categories, sprints, expenses, meta] = await Promise.all(STORES.map((s) => this.all(s)));
     return { app: 'sprintsaver', schema: DB_VERSION, exportedAt: new Date().toISOString(), categories, sprints, expenses, meta };
@@ -102,8 +118,26 @@ export const DB = {
   },
   async clearAll() {
     const db = await openDB();
-    const tx = db.transaction(STORES, 'readwrite');
-    STORES.forEach((s) => tx.objectStore(s).clear());
+    const stores = [...STORES, 'sync'];
+    const tx = db.transaction(stores, 'readwrite');
+    stores.forEach((s) => tx.objectStore(s).clear());
     await completed(tx);
   },
 };
+
+function saveHistory(tx, { sprint, categories, expenses }, newOnly = false) {
+  const sprints = tx.objectStore('sprints'), items = tx.objectStore('categories'), entries = tx.objectStore('expenses');
+  const add = () => {
+    sprints.add({ ...sprint, historyCategories: categories });
+    categories.forEach((item) => {
+      const existing = items.getKey(item.id);
+      existing.onsuccess = () => { if (existing.result === undefined) items.add({ ...item, archived: true }); };
+    });
+    expenses.forEach((e) => entries.add(e));
+  };
+  if (newOnly) add();
+  else {
+    const existing = sprints.getKey(sprint.id);
+    existing.onsuccess = () => { if (existing.result === undefined) add(); };
+  }
+}

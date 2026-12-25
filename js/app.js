@@ -1,6 +1,9 @@
 import { DB } from './db.js';
 import * as Chart from './charts.js';
 import { confetti, coinBurst, countUp, odometer, flyTo, floatText, flash, replay, spotlight, spotlightIdle, sfx, setSound, initFx, reduceMotion } from './fx.js';
+import { parseFirebaseConfig } from './firebase-sync.js';
+import { SharedStore } from './shared-store.js';
+import { readSprintFile, writeSprintFile } from './sprint-data.js';
 
 /* ---------------------------------- helpers ---------------------------------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -50,12 +53,98 @@ function parseEmoji(value) {
 const state = {
   categories: [], sprints: [], expenses: [],
   customEmojis: [],
-  settings: { currency: 'INR', name: '', sound: true },
+  settings: { currency: 'INR', name: '', emoji: '', sound: true },
   viewId: null, tab: 'home', statsId: null,
   seenBadges: [], lastLevel: 1,
 };
 let statCache = new Map();
 const dirty = () => { statCache = new Map(); };
+const FIREBASE_CONFIG = 'sprintsaver-firebase';
+let shared, sharedError = '', sharedBusy = false, syncTimer;
+const isShared = (id) => !!id && id === shared?.cached?.sprint.id;
+const hasProfile = () => !!state.settings.name?.trim() && !!parseEmoji(state.settings.emoji || '');
+const errorText = (err) => esc(err?.message || err || 'Unknown error');
+const emulator = () => shared?.config.projectId === 'demo-sprintsaver' && ['localhost', '127.0.0.1'].includes(location.hostname)
+  && new URLSearchParams(location.search).has('firebase-emulator');
+
+function addSharedToState() {
+  const data = shared?.active;
+  if (!data || data.currency !== state.settings.currency) return;
+  state.sprints = [...state.sprints.filter((s) => s.id !== data.sprint.id), data.sprint];
+  state.expenses = [...state.expenses.filter((e) => e.sprintId !== data.sprint.id), ...data.expenses];
+  dirty();
+}
+
+async function sharedAction(work, { refreshView = true } = {}) {
+  if (sharedBusy) {
+    toast('Shared sprint sync is already running', { type: 'warn' });
+    return false;
+  }
+  sharedBusy = true;
+  try {
+    await work();
+    sharedError = '';
+    return true;
+  } catch (err) {
+    sharedError = err?.code === 'permission-denied'
+      ? 'Firebase denied access. Check device approval and permissions, then sync again.'
+      : err?.message || String(err || 'Unknown error');
+    toast(esc(sharedError), { type: 'warn', duration: 5000 });
+    return false;
+  } finally {
+    sharedBusy = false;
+    if (refreshView) render({ animate: false });
+  }
+}
+
+async function refreshShared() {
+  if (!shared || !hasProfile()) return false;
+  const ok = await sharedAction(async () => {
+    await shared.connect(emulator());
+    shared.subscribeChanges((change) => {
+      if (!change || change.error || change.actor === shared.device) return;
+      if (shared.notificationRevision === change.revision) return;
+      shared.notificationRevision = change.revision;
+      toast('A team member updated the shared sprint', {
+        type: 'info', action: 'Sync', duration: 8000,
+        onAction: () => { refreshShared(); },
+      });
+    });
+    await shared.refresh();
+    addSharedToState();
+  });
+  if (ok && !shared.hasNewSprint && shared.pending.length) scheduleSync();
+  return ok;
+}
+
+function scheduleSync() {
+  if (syncTimer) return;
+  syncTimer = setTimeout(async () => {
+    syncTimer = undefined;
+    if (!shared?.pending.length || shared.hasNewSprint || !shared.checked || !shared.remote || !navigator.onLine) return;
+    if (sharedBusy) return scheduleSync();
+    const ok = await sharedAction(() => shared.flush());
+    if (ok && shared.pending.length) scheduleSync();
+  }, 5000);
+}
+
+async function showNewShared() {
+  await sharedAction(async () => {
+    if (!shared?.hasNewSprint) throw new Error('Sync to check for a new shared sprint.');
+    if (shared.remote.currency !== state.settings.currency) {
+      throw new Error(`Set currency to ${shared.remote.currency} in Settings before opening this shared sprint.`);
+    }
+    if (shared.pending.length && !(await confirmSheet({
+      title: 'Keep unsynced edits locally?',
+      message: 'The previous sprint has closed. Your queued edits will be saved on this device in a separate copy and will not be uploaded.',
+      ok: 'Keep copy and view',
+    }))) return;
+    await shared.viewNew();
+    await load();
+    state.viewId = shared.active.sprint.id;
+    state.tab = 'home';
+  });
+}
 
 let nf, nfCompact, curSymbol;
 function setupMoney() {
@@ -83,6 +172,7 @@ async function load() {
     state.categories = seed;
   }
   state.categories.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  addSharedToState();
   dirty();
   setupMoney();
 }
@@ -97,14 +187,17 @@ const sprintDates = (s, format) => s.end
   : `From ${fmtD(s.start, format)} · No end date`;
 const canEndSprint = (s) => !s.end && status(s) === 'active';
 const STATUS_LABEL = { active: 'Live', upcoming: 'Upcoming', completed: 'Completed' };
-const catById = (id) => state.categories.find((c) => c.id === id) || { id, name: 'Deleted item', emoji: '❔', color: '#777', archived: true };
 const sprintById = (id) => state.sprints.find((s) => s.id === id);
+const sprintCategories = (sprintId) => isShared(sprintId) ? shared.cached.categories : sprintById(sprintId)?.historyCategories;
+const catById = (id, sprintId) => sprintCategories(sprintId)?.find((c) => c.id === id)
+  || state.categories.find((c) => c.id === id) || { id, name: 'Deleted item', emoji: '❔', color: '#777777', archived: true };
+const mergeCategories = (primary, extra = []) => [...new Map([...extra, ...primary].map((c) => [c.id, c])).values()];
 const sprintsAsc = () => [...state.sprints].sort((a, b) => a.start.localeCompare(b.start));
 const sprintsDesc = () => sprintsAsc().reverse();
 
 const UNP_COLOR = '#a78bfa';
 // Unplanned = free-title expense, or spending on a global item that isn't in this sprint's plan.
-const expMeta = (e) => (e.unplanned ? { emoji: '🎲', name: e.title || 'Unplanned', color: UNP_COLOR } : catById(e.categoryId));
+const expMeta = (e) => (e.unplanned ? { emoji: '🎲', name: e.title || 'Unplanned', color: UNP_COLOR } : catById(e.categoryId, e.sprintId));
 const unpKey = (e) => expMeta(e).name.trim().toLowerCase();
 
 function stats(s) {
@@ -122,7 +215,7 @@ function stats(s) {
     const limit = alloc[id], sp = round2(byCat[id] || 0);
     const pct = (sp / limit) * 100;
     const st = sp > limit ? 'over' : pct >= 80 ? 'near' : 'ok';
-    return { id, cat: catById(id), limit, spent: sp, left: round2(limit - sp), pct, state: st, planned: true };
+    return { id, cat: catById(id, s.id), limit, spent: sp, left: round2(limit - sp), pct, state: st, planned: true };
   }).sort((a, b) => (b.limit - a.limit) || (b.spent - a.spent));
   const groups = new Map();
   unplanned.forEach((e) => {
@@ -267,6 +360,8 @@ const sectionH = (ico, title, side = '') => `<div class="section-h"><h2><span cl
 const pageH = (ico, title, sub) => `<div class="page-h"><span class="page-ico" aria-hidden="true">${ico}</span><div><h1>${title}</h1><p class="muted">${sub}</p></div></div>`;
 
 function pickCurrent() {
+  const sharedSprint = sprintById(shared?.cached?.sprint.id);
+  if (sharedSprint && status(sharedSprint) !== 'completed') return sharedSprint;
   const live = state.sprints.find((s) => status(s) === 'active');
   if (live) return live;
   const past = state.sprints.filter((s) => status(s) === 'completed').sort((a, b) => b.end.localeCompare(a.end))[0];
@@ -304,7 +399,11 @@ function render({ animate = true, dir = 0 } = {}) {
   setupMoney();
   const g = game();
   renderHeader(g);
-  view.innerHTML = { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
+  const sharedNotice = state.tab === 'home' && shared?.hasNewSprint
+    ? `<section class="card row"><span>New shared sprint: <b>${esc(shared.remote.sprint.name)}</b></span><button class="mini" data-act="view-shared">View</button></section>` : '';
+  const queueNotice = state.tab === 'home' && shared?.pending.length
+    ? `<section class="card row"><span class="small">${shared.pending.length} shared change(s) saved on this device, not yet synced.</span><button class="mini" data-act="firebase">Sync</button></section>` : '';
+  view.innerHTML = sharedNotice + queueNotice + { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
   [...view.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 10)));
   view.style.setProperty('--dir', dir);
   // Quiet re-renders (after logging/editing) skip the entrance stagger so feedback effects stand out.
@@ -408,9 +507,24 @@ function txList(expenses, limit = Infinity) {
         <button class="tx" data-act="edit-expense" data-id="${e.id}" style="--accent:${c.color};--k:${Math.min(k++, 12)}">
           <span class="tx-ico">${esc(c.emoji)}</span>
           <span class="tx-main"><b>${esc(c.name)}${e.unplanned ? '<i class="tag-unp">Unplanned</i>' : ''}</b>${e.note ? `<small>${esc(e.note)}</small>` : ''}</span>
+          ${e.author ? `<span class="tag-rec" aria-label="Logged by ${esc(e.author.name)}" title="${esc(e.author.name)}">${esc(e.author.emoji)}</span>` : ''}
           <span class="tx-amt">−${money(e.amount)}</span>
         </button>`; }).join('')}
     </div>`).join('');
+}
+
+function spendingByUser(expenses) {
+  const users = new Map();
+  for (const e of expenses) {
+    const key = e.author?.id ?? null;
+    const line = users.get(key) || { name: 'Not attributed', emoji: '—', amount: 0, count: 0, latest: -1 };
+    if (e.author && e.createdAt >= line.latest) {
+      line.name = e.author.name; line.emoji = e.author.emoji; line.latest = e.createdAt;
+    }
+    line.amount += e.amount; line.count++;
+    users.set(key, line);
+  }
+  return [...users.values()].sort((a, b) => b.amount - a.amount);
 }
 
 function renderHome(g) {
@@ -442,7 +556,7 @@ function renderHome(g) {
   <section class="card hero ${over ? 'is-over' : ''}">
     <div class="hero-fx" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <div class="hero-top">
-      <span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>
+      <span class="chip status-${st.status}">${STATUS_LABEL[st.status]}${isShared(s.id) ? ' · Shared' : ''}</span>
       ${stars || `<span class="hero-dates">📅 ${sprintDates(s)}</span>`}
     </div>
     <p class="eyebrow">${heroLabel}${hasUnp ? ' <span class="excl">excl. unplanned</span>' : ''}</p>
@@ -622,6 +736,10 @@ function renderStats(g) {
   </section>
   ${sectionH('🔍', 'Sprint deep-dive')}
   <div class="chips-scroll">${sprintsDesc().map((s) => `<button class="pick ${s.id === focus.id ? 'on' : ''}" data-act="stats-focus" data-id="${s.id}">${esc(s.name)}</button>`).join('')}</div>
+  ${fs.expenses.some((e) => e.author) ? `<section class="card chart-card">
+    <div class="chart-h"><h3>Spending by person</h3><span class="muted small">${esc(focus.name)}</span></div>
+    <ul class="legend">${spendingByUser(fs.expenses).map((u) => `<li><span>${esc(u.emoji)} ${esc(u.name)} · ${u.count} logged</span><b>${money(u.amount)}</b></li>`).join('')}</ul>
+  </section>` : ''}
   <section class="card chart-card">
     <div class="chart-h"><h3>Where it went</h3><span class="muted small">${esc(focus.name)}</span></div>
     ${segs.length ? `<div class="donut-row">
@@ -671,7 +789,7 @@ function renderSprints() {
     return `<button class="card sprint-card ${st.status} ${s.id === cur?.id ? 'viewing' : ''}" data-act="sprint-menu" data-id="${s.id}">
       <div class="row"><span class="row-l"><b>${esc(s.name)}</b>${done ? starsHtml(starCount(st)) : ''}</span>
         ${done ? `<span class="stage-tag ${over ? 'lost' : 'won'}">${over ? 'Busted' : 'Cleared'}</span>` : `<span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>`}</div>
-      <div class="muted small">${sprintDates(s, { day: 'numeric', month: 'short', year: 'numeric' })}${s.end ? ` · ${st.totalDays} days` : ''} · ${st.items.length} items${st.unplannedTotal ? ` · <span class="unp-txt">🎲 ${money(st.unplannedTotal)} unplanned</span>` : ''}</div>
+      <div class="muted small">${isShared(s.id) ? 'Shared · ' : ''}${sprintDates(s, { day: 'numeric', month: 'short', year: 'numeric' })}${s.end ? ` · ${st.totalDays} days` : ''} · ${st.items.length} items${st.unplannedTotal ? ` · <span class="unp-txt">🎲 ${money(st.unplannedTotal)} unplanned</span>` : ''}</div>
       <div class="meter sm"><span class="${over ? 'over' : ''}" style="--w:${Math.min(100, st.spentPct)}%"></span></div>
       <div class="row small"><span>Spent <b>${money(st.spent)}</b> of ${money(s.budget)}</span>
       <span class="${over ? 'neg' : 'pos'}">${over ? 'Over' : done ? 'Saved' : 'Left'} <b>${money(Math.abs(st.remaining))}</b></span></div>
@@ -827,10 +945,18 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
   const ex = id ? state.expenses.find((e) => e.id === id) : null;
   const sprint = ex ? sprintById(ex.sprintId) : viewSprint();
   if (!sprint) { toast('Create a sprint first ✨'); return sprintSheet(); }
+  const cloud = isShared(sprint.id);
+  if (cloud && ex && ex.author?.id !== shared.device) {
+    return toast(`Logged by ${esc(ex.author?.name || 'another device')}. Only that device can edit this expense.`, { type: 'warn' });
+  }
+  if (cloud && !hasProfile()) { toast('Set your name and emoji before logging a shared expense', { type: 'warn' }); return settingsSheet(); }
+  if (cloud && shared.hasNewSprint) return toast('Open the new shared sprint before logging another expense', { type: 'warn' });
   const st = stats(sprint);
   const planned = st.items.map((i) => i.cat);
-  let cats = [...planned, ...state.categories.filter((c) => !c.archived && !planned.includes(c))];
-  if (ex && !ex.unplanned && !cats.find((c) => c.id === ex.categoryId)) cats.push(catById(ex.categoryId));
+  let cats = [...planned, ...(cloud ? shared.cached.categories : state.categories)
+    .filter((c) => !c.archived && !planned.some((p) => p.id === c.id))];
+  const expenseCategory = (id) => catById(id, sprint.id);
+  if (ex && !ex.unplanned && !cats.find((c) => c.id === ex.categoryId)) cats.push(expenseCategory(ex.categoryId));
   let sel = (ex && !ex.unplanned ? ex.categoryId : null) || catId || cats[0]?.id || null;
   let mode = ex ? (ex.unplanned ? 'unplanned' : 'planned') : unplanned ? 'unplanned' : 'planned';
   const t = today();
@@ -839,11 +965,13 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
   const suggestions = unplannedHistory().filter((r) => !r.isItem).slice(0, 10);
 
   const chips = () => cats.map((c) => `<button type="button" class="pick ${c.id === sel ? 'on' : ''}" data-id="${c.id}" style="--accent:${c.color}">${esc(c.emoji)} ${esc(c.name)}${st.alloc[c.id] ? '' : ' <i class="tag-unp">not planned</i>'}</button>`).join('')
-    + '<button type="button" class="pick add" data-new="1">＋ New item</button>';
+    + (cloud ? '' : '<button type="button" class="pick add" data-new="1">＋ New item</button>');
 
   openSheet({
     title: ex ? 'Edit expense' : `Spend · ${sprint.name}`,
     body: `
+      ${ex?.author ? `<p class="muted small">Logged by ${esc(ex.author.emoji)} ${esc(ex.author.name)}</p>` : ''}
+      ${cloud ? '<p class="muted small">Shared expenses save here first and sync together after a few seconds.</p>' : ''}
       <div class="amount-field"><span class="cur">${esc(curSymbol)}</span>
         <input id="f-amt" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0" value="${ex ? ex.amount : ''}" aria-label="Amount"></div>
       <div class="hint-line" id="f-hint">&nbsp;</div>
@@ -875,7 +1003,7 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
         const v = num(amt.value);
         if (mode === 'unplanned' || !st.alloc[sel]) {
           const left = round2(st.remaining + prevAmount - v);
-          const name = mode === 'unplanned' ? 'Unplanned' : `${esc(catById(sel).name)} isn't in this sprint's plan — tracked as unplanned`;
+          const name = mode === 'unplanned' ? 'Unplanned' : `${esc(expenseCategory(sel).name)} isn't in this sprint's plan — tracked as unplanned`;
           hint.innerHTML = left >= 0 ? `🎲 ${name} · ${money(left)} left in sprint after this` : `🎲 ${name} · sprint will be over by ${money(-left)}`;
           hint.className = `hint-line ${left < 0 ? 'danger' : 'unp'}`;
           return;
@@ -883,7 +1011,7 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
         const item = st.items.find((i) => i.id === sel);
         const already = item.spent - (ex && !ex.unplanned && ex.categoryId === sel ? ex.amount : 0);
         const left = round2(item.limit - already - v);
-        const c = catById(sel);
+        const c = expenseCategory(sel);
         hint.innerHTML = left >= 0 ? `${money(left)} left in ${esc(c.name)} after this` : `⚠️ ${esc(c.name)} will be over by ${money(-left)}`;
         hint.className = `hint-line ${left < 0 ? 'danger' : left < item.limit * 0.2 ? 'warn' : 'ok'}`;
       };
@@ -929,31 +1057,51 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
         if (d < sprint.start || (sprint.end && d > sprint.end)) {
           return toast(sprint.end ? `Date must be within ${sprintDates(sprint)}` : `Date must be on or after ${fmtD(sprint.start)}`, { type: 'warn' });
         }
-        const base = ex ? { id: ex.id, sprintId: ex.sprintId, createdAt: ex.createdAt } : { id: uid(), sprintId: sprint.id, createdAt: Date.now() };
+        const author = ex?.author || (cloud ? { id: shared.device, name: state.settings.name.trim(), emoji: state.settings.emoji } : null);
+        const base = { id: ex?.id || uid(), sprintId: sprint.id, createdAt: ex?.createdAt ?? Date.now(), ...(author ? { author } : {}) };
         const rec = mode === 'unplanned'
           ? { ...base, amount, unplanned: true, title: t, categoryId: null, note: $('#f-note', el).value.trim(), date: d }
           : { ...base, amount, categoryId: sel, note: $('#f-note', el).value.trim(), date: d };
-        await DB.put('expenses', rec);
-        if (ex) state.expenses[state.expenses.indexOf(ex)] = rec; else state.expenses.push(rec);
+        const save = $('#f-save', el);
+        save.disabled = true;
+        if (!(await saveExpense(sprint.id, rec.id, rec))) { save.disabled = false; return; }
+        state.expenses = [...state.expenses.filter((e) => e.id !== rec.id), rec];
         dirty();
         close();
         state.viewId = sprint.id;
         if (state.tab !== 'home') state.tab = 'home';
         render({ animate: false });
         feedback(sprint, rec, !ex);
+        if (cloud) toast('Saved to this device · sync queued');
       };
       $('#f-del', el)?.addEventListener('click', async () => {
         if (!(await confirmSheet({ title: 'Delete expense?', message: `${money(ex.amount)} · ${esc(expMeta(ex).name)}`, ok: 'Delete', danger: true }))) return;
-        await DB.del('expenses', ex.id);
+        if (!(await saveExpense(sprint.id, ex.id, null))) return;
         state.expenses = state.expenses.filter((e) => e.id !== ex.id);
         dirty(); close(); render({ animate: false }); sfx('remove');
         toast('Expense deleted', { action: 'Undo', onAction: async () => {
           if (sprint.endedManually && ex.date > sprint.end) return toast('This expense is dated after the sprint ended', { type: 'warn' });
-          await DB.put('expenses', ex); state.expenses.push(ex); dirty(); render({ animate: false });
+          if (!(await saveExpense(sprint.id, ex.id, ex, cloud))) return;
+          state.expenses.push(ex); dirty(); render({ animate: false });
         } });
       });
     },
   });
+}
+
+async function saveExpense(sprintId, id, expense, cloud = isShared(sprintId)) {
+  try {
+    if (cloud) {
+      if (sharedBusy) throw new Error('Sync is in progress. Try saving again in a moment.');
+      await shared.queue(sprintId, id, expense);
+      scheduleSync();
+    } else if (expense) await DB.put('expenses', expense);
+    else await DB.del('expenses', id);
+    return true;
+  } catch (err) {
+    toast(`Expense was not saved: ${errorText(err)}`, { type: 'danger', duration: 5000 });
+    return false;
+  }
 }
 
 function feedback(sprint, rec, isNew) {
@@ -1058,11 +1206,15 @@ function planUnplanned(key) {
 }
 
 /* ---------------------------------- sprints ---------------------------------- */
-function latestSprint() { return sprintsAsc().pop() || null; }
-
-function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
+function sprintSheet(sprint = null, { template = null, prefill = {}, cloud = isShared(sprint?.id) } = {}) {
   const editing = !!sprint;
-  const latest = latestSprint();
+  if (cloud && (!shared?.checked || !hasProfile() || shared.hasNewSprint)) {
+    return toast('Sync and view the current shared sprint before making changes', { type: 'warn' });
+  }
+  if (cloud && !editing && !shared.canStartNew()) {
+    return toast('The shared sprint is still running. End or close it before starting another one.', { type: 'warn', duration: 5000 });
+  }
+  const latest = cloud ? shared.active?.sprint : sprintsAsc().filter((s) => !isShared(s.id)).at(-1);
   let start, end, budget, alloc = {};
   if (editing) {
     ({ start, end, budget } = sprint);
@@ -1078,12 +1230,16 @@ function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
     }
   }
   Object.entries(prefill).forEach(([id, amount]) => { if (!alloc[id]) alloc[id] = amount; });
-  const rowsCats = [...state.categories.filter((c) => !c.archived), ...Object.keys(alloc).map(catById).filter((c) => c.archived)];
+  const referenceSprint = (sprint || template || latest)?.id;
+  const catalog = mergeCategories(cloud ? state.categories : sprintCategories(referenceSprint) || [], cloud ? shared.cached?.categories : state.categories);
+  const rowsCats = [...catalog.filter((c) => !c.archived || alloc[c.id]), ...Object.keys(alloc)
+    .filter((id) => !catalog.some((c) => c.id === id)).map((id) => catById(id, referenceSprint))];
   const others = sprintsDesc().filter((s) => s.id !== sprint?.id);
 
   openSheet({
-    title: editing ? 'Edit sprint' : template ? 'Duplicate sprint' : 'New sprint',
+    title: cloud ? editing ? 'Edit shared sprint' : 'New shared sprint' : editing ? 'Edit sprint' : template ? 'Duplicate sprint' : 'New sprint',
     body: `
+      ${cloud ? '<p class="muted small">Only the workspace owner can change the shared sprint. Starting a new one makes the previous sprint available to import for 30 days.</p>' : ''}
       <label class="field"><span>Sprint name</span><input id="s-name" maxlength="30" value="${esc(editing ? sprint.name : monthName(start))}"></label>
       <div class="two">
         <label class="field"><span>Starts</span><input type="date" id="s-start" value="${start}"></label>
@@ -1144,7 +1300,7 @@ function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
       });
       $$('[data-tool]', el).forEach((t) => (t.onclick = () => {
         if (t.dataset.tool === 'defaults') {
-          inputs().forEach((i) => { const c = catById(i.dataset.cat); i.value = c.defaultAmount || ''; });
+          inputs().forEach((i) => { const c = catById(i.dataset.cat, referenceSprint); i.value = c.defaultAmount || ''; });
           if (!num(bIn.value)) bIn.value = sum(inputs(), (i) => num(i.value)) || '';
         } else {
           const b = num(bIn.value);
@@ -1182,10 +1338,24 @@ function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
         if (!s0) return toast('Choose a start date', { type: 'warn' });
         if (e0 && e0 < s0) return toast('End date must be on or after the start date', { type: 'warn' });
         if (!b) return toast('Set a budget above zero', { type: 'warn' });
-        const clash = state.sprints.find((o) => o.id !== sprint?.id && !(e0 && e0 < o.start) && !(o.end && s0 > o.end));
+        const clash = state.sprints.find((o) => isShared(o.id) === cloud && o.id !== sprint?.id && !(e0 && e0 < o.start) && !(o.end && s0 > o.end));
         if (clash) return toast(`Dates overlap with “${esc(clash.name)}” (${sprintDates(clash)}).${!clash.end ? ' End it or set an end date first.' : ''}`, { type: 'danger', duration: 4500 });
         const allocations = inputs().map((i) => ({ categoryId: i.dataset.cat, amount: num(i.value) })).filter((a) => a.amount > 0);
         const rec = { ...(sprint || { id: uid(), createdAt: Date.now() }), name, start: s0, end: e0, budget: b, allocations };
+        if (cloud) {
+          const button = $('#s-save', el);
+          if (!editing && shared.cached && !(await confirmSheet({
+            title: 'Start a new shared sprint?', message: 'This replaces the current cloud sprint and opens its 30-day import window.', ok: 'Start shared sprint',
+          }))) return;
+          button.disabled = true;
+          const ok = await saveSharedSprint(rec);
+          if (!ok) { button.disabled = false; return; }
+          if ($('#s-savedef', el).checked) await saveDefaults(allocations);
+          close();
+          state.viewId = rec.id; state.tab = 'home';
+          render(); toast(editing ? 'Shared sprint updated' : 'Shared sprint started', { type: 'success' });
+          return;
+        }
         if (editing) {
           const outside = state.expenses.filter((x) => x.sprintId === sprint.id && (x.date < s0 || (e0 && x.date > e0)));
           if (outside.length) {
@@ -1209,8 +1379,31 @@ function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
 
 async function saveDefaults(allocations) {
   const m = {}; allocations.forEach((a) => { m[a.categoryId] = a.amount; });
-  state.categories.forEach((c) => { if (!c.archived) c.defaultAmount = m[c.id] || 0; });
-  await DB.putMany('categories', state.categories);
+  const local = await DB.all('categories');
+  local.forEach((c) => { if (!c.archived) c.defaultAmount = m[c.id] || 0; });
+  await DB.putMany('categories', local);
+  const defaults = new Map(local.map((c) => [c.id, c.defaultAmount]));
+  state.categories.forEach((c) => { if (defaults.has(c.id)) c.defaultAmount = defaults.get(c.id); });
+}
+
+async function saveSharedSprint(sprint) {
+  return sharedAction(async () => {
+    if (!shared?.checked || shared.hasNewSprint) throw new Error('Sync and open the current shared sprint first.');
+    if (sprint.id !== shared.cached?.sprint.id && !shared.canStartNew()) {
+      throw new Error('The shared sprint is still running. End or close it before starting another one.');
+    }
+    await shared.flush();
+    const referenced = new Set(sprint.allocations.map((a) => a.categoryId));
+    if (isShared(sprint.id)) {
+      shared.active.expenses.forEach((e) => { if (e.categoryId) referenced.add(e.categoryId); });
+    }
+    const categories = mergeCategories(state.categories, shared.cached?.categories).filter((c) => !c.archived || referenced.has(c.id));
+    const { current, previous } = await shared.client.saveSprint({ sprint, categories, currency: state.settings.currency }, shared.cached?.sprint.id ?? null);
+    shared.remote = current;
+    if (shared.hasNewSprint) await shared.viewNew(previous);
+    else await shared.setCache(shared.remote);
+    await load();
+  }, { refreshView: false });
 }
 
 function sprintMenu(id) {
@@ -1225,15 +1418,17 @@ function sprintMenu(id) {
       </div>
       <div class="menu">
         <button data-m="view"><span>🏠</span>Open on Home</button>
+        ${isShared(id) ? '' : '<button data-m="share"><span>📤</span>Share sprint history</button>'}
         ${canEndSprint(s) ? '<button data-m="end"><span>🏁</span>End sprint</button>' : ''}
         <button data-m="edit"><span>✏️</span>Edit dates, budget &amp; items</button>
         <button data-m="dup"><span>⧉</span>Use this plan for a new sprint</button>
         <button data-m="apply"><span>⇄</span>Apply this plan to another sprint</button>
         <button data-m="defaults"><span>📌</span>Save this plan as item defaults</button>
-        <button data-m="del" class="danger"><span>🗑️</span>Delete sprint${ex ? ` (+${ex} expenses)` : ''}</button>
+        ${isShared(id) ? '' : `<button data-m="del" class="danger"><span>🗑️</span>Delete sprint${ex ? ` (+${ex} expenses)` : ''}</button>`}
       </div>`,
     onMount: (el, close) => $$('[data-m]', el).forEach((b) => (b.onclick = async () => {
       const m = b.dataset.m;
+      if (m === 'share') return shareSprint(s);
       close();
       await new Promise((r) => setTimeout(r, 60));
       if (m === 'view') { state.viewId = id; state.tab = 'home'; render(); }
@@ -1268,10 +1463,14 @@ async function endSprint(id) {
     return toast('Move or remove expenses dated after today before ending this sprint', { type: 'warn', duration: 4500 });
   }
   const rec = { ...s, end, endedManually: true };
-  try {
-    await DB.put('sprints', rec);
-  } catch (err) {
-    return toast(`Could not end sprint: ${esc(err.message || err)}`, { type: 'danger' });
+  if (isShared(id)) {
+    if (!(await saveSharedSprint(rec))) return;
+  } else {
+    try {
+      await DB.put('sprints', rec);
+    } catch (err) {
+      return toast(`Could not end sprint: ${esc(err.message || err)}`, { type: 'danger' });
+    }
   }
   Object.assign(s, rec);
   state.viewId = id; state.tab = 'home';
@@ -1285,7 +1484,7 @@ async function endSprint(id) {
 }
 
 function applyPlanSheet(src) {
-  const targets = sprintsDesc().filter((s) => s.id !== src.id);
+  const targets = sprintsDesc().filter((s) => s.id !== src.id && !isShared(s.id));
   if (!targets.length) return toast('No other sprints yet — use “New sprint” instead', { type: 'warn' });
   openSheet({
     title: 'Apply plan to…',
@@ -1478,6 +1677,138 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
 }
 
 /* --------------------------------- settings ---------------------------------- */
+function downloadFile(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+async function shareSprint(sprint) {
+  try {
+    const expenses = state.expenses.filter((e) => e.sprintId === sprint.id);
+    const ids = new Set([...sprint.allocations.map((a) => a.categoryId), ...expenses.map((e) => e.categoryId)]);
+    const categories = mergeCategories(sprintCategories(sprint.id) || [], state.categories).filter((c) => ids.has(c.id));
+    const deviceIds = new Map();
+    const portable = expenses.map((e) => {
+      if (!e.author) return e;
+      if (!deviceIds.has(e.author.id)) deviceIds.set(e.author.id, crypto.randomUUID());
+      return { ...e, author: { ...e.author, id: deviceIds.get(e.author.id) } };
+    });
+    const data = writeSprintFile({ sprint, categories, expenses: portable, currency: state.settings.currency });
+    const name = `sprintsaver-${sprint.start}.json`;
+    const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'SprintSaver sprint history' });
+        return;
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        console.warn('Could not open file sharing; downloading instead', err);
+      }
+    }
+    downloadFile(file, name);
+    toast('Sprint downloaded. Attach this JSON file in WhatsApp.');
+  } catch (err) {
+    if (err.name !== 'AbortError') toast(`Could not share sprint: ${errorText(err)}`, { type: 'danger' });
+  }
+}
+
+async function importHistory(data) {
+  if (data.currency !== state.settings.currency) throw new Error(`Set currency to ${data.currency} before importing this sprint.`);
+  if (sprintById(data.sprint.id)) throw new Error('This sprint is already on this device.');
+  await DB.addSprintHistory(data);
+  await load();
+  render({ animate: false });
+  toast(`Imported “${esc(data.sprint.name)}” on this device`, { type: 'success' });
+}
+
+function firebaseSheet() {
+  const device = shared?.device;
+  const current = shared?.remote;
+  const history = Object.entries(current?.archives || {}).sort((a, b) => b[1].expiresAt - a[1].expiresAt);
+  openSheet({
+    title: 'Shared sprint · Firebase',
+    body: `
+      <p class="muted small">Paste your Firebase web app configuration as JSON. It stays in this browser and is not included in backups. Do not paste a service-account key.</p>
+      ${!hasProfile() ? '<p class="muted small">First, save your name and choose a profile emoji in Settings.</p>' : ''}
+      <label class="field"><span>Web configuration (JSON)</span><textarea id="fb-config" rows="5" placeholder='{"apiKey":"…","projectId":"…","appId":"…","databaseURL":"https://PROJECT-default-rtdb.firebaseio.com"}'></textarea></label>
+      <div class="sheet-actions"><button class="btn primary grow" id="fb-save">${shared ? 'Change connection' : 'Connect'}</button></div>
+      ${shared ? `<p class="small">Project: <b>${esc(shared.config.projectId)}</b>${shared.pending.length ? ` · ${shared.pending.length} queued change(s)` : ''}</p>
+      ${device ? `<label class="field"><span>Device ID · send to the project owner for approval</span><input readonly value="${esc(device)}"></label>` : ''}
+      ${sharedError ? `<p class="small amber">${esc(sharedError)}</p>` : ''}
+      <div class="menu">
+        <button id="fb-sync"><span>↻</span>Sync now</button>
+        ${shared.pending.length ? '<button id="fb-recover"><span>💾</span>Keep queued edits in a local copy</button>' : ''}
+        ${shared.hasNewSprint ? '<button id="fb-view"><span>📥</span>View new shared sprint</button>' : ''}
+        ${shared.checked && !shared.hasNewSprint
+          ? `<button id="fb-new" ${shared.canStartNew() ? '' : 'disabled'}><span>🚀</span>${shared.canStartNew() ? 'Start a shared sprint (owner)' : 'Current shared sprint is running'}</button>`
+          : ''}
+        ${shared.active ? '<button id="fb-current"><span>🏠</span>Open current shared sprint</button>' : ''}
+        <button class="danger" id="fb-off"><span>×</span>Disconnect from Firebase</button>
+      </div>
+      ${history.length ? `<span class="lbl">Shared sprint archives</span><div class="menu">${history.map(([id, info]) =>
+        info.expiresAt > Date.now()
+          ? `<button data-archive="${esc(id)}"><span>📥</span><span>${esc(info.name)}<small class="muted"> · Import by ${new Date(info.expiresAt).toLocaleDateString()}</small></span></button>`
+          : `<button data-clean="${esc(id)}"><span>⌛</span><span>${esc(info.name)}<small class="muted"> · Marked for deletion (owner)</small></span></button>`
+      ).join('')}</div>` : ''}` : ''}`,
+    onMount: (el, close) => {
+      $('#fb-save', el).onclick = () => {
+        try {
+          if (!hasProfile()) throw new Error('Save your name and emoji in Settings before connecting.');
+          if (shared?.pending.length) throw new Error('Sync your queued expenses before changing the connection.');
+          if (sharedBusy) throw new Error('Wait for the current sync to finish.');
+          const config = parseFirebaseConfig($('#fb-config', el).value);
+          localStorage.setItem(FIREBASE_CONFIG, JSON.stringify(config));
+          location.reload();
+        } catch (err) { toast(errorText(err), { type: 'warn', duration: 5000 }); }
+      };
+      $('#fb-sync', el)?.addEventListener('click', async () => {
+        close();
+        if (!(await refreshShared())) { firebaseSheet(); return; }
+        if (shared.pending.length && !shared.hasNewSprint) await sharedAction(() => shared.flush());
+        firebaseSheet();
+      });
+      $('#fb-view', el)?.addEventListener('click', () => { close(); showNewShared(); });
+      $('#fb-recover', el)?.addEventListener('click', async () => {
+        if (!(await confirmSheet({ title: 'Stop syncing queued edits?', message: 'Save the sprint with your queued edits as a local copy and clear the upload queue.', ok: 'Keep local copy' }))) return;
+        close();
+        const ok = await sharedAction(async () => { await shared.keepPendingLocally(); await load(); });
+        if (ok) toast('Recovered sprint saved on this device', { type: 'success' });
+      });
+      $('#fb-new', el)?.addEventListener('click', () => {
+        if (!shared.canStartNew()) return toast('End or close the current shared sprint before starting another.', { type: 'warn' });
+        close(); sprintSheet(null, { cloud: true });
+      });
+      $('#fb-current', el)?.addEventListener('click', () => {
+        if (shared.active.currency !== state.settings.currency) return toast(`Set currency to ${esc(shared.active.currency)} before opening this sprint`, { type: 'warn' });
+        close(); state.viewId = shared.active.sprint.id; state.tab = 'home'; render();
+      });
+      $('#fb-off', el)?.addEventListener('click', async () => {
+        try {
+          if (sharedBusy || shared.pending.length) throw new Error('Finish syncing queued changes before disconnecting.');
+          if (!(await confirmSheet({ title: 'Disconnect on this device?', message: 'Your local history stays on this device. Shared data will not be changed.', ok: 'Disconnect' }))) return;
+          localStorage.removeItem(FIREBASE_CONFIG);
+          location.reload();
+        } catch (err) { toast(errorText(err), { type: 'warn' }); }
+      });
+      $$('[data-archive]', el).forEach((b) => (b.onclick = async () => {
+        await sharedAction(async () => {
+          if (sprintById(b.dataset.archive)) throw new Error('This sprint is already on this device.');
+          await importHistory(await shared.client.loadArchive(b.dataset.archive));
+        });
+      }));
+      $$('[data-clean]', el).forEach((b) => (b.onclick = async () => {
+        if (!(await confirmSheet({ title: 'Delete expired cloud archive?', message: 'Copies already imported to phones will be kept.', ok: 'Delete archive', danger: true }))) return;
+        close();
+        await sharedAction(async () => { await shared.client.removeExpired(b.dataset.clean); await shared.refresh(); });
+        firebaseSheet();
+      }));
+    },
+  });
+}
+
 async function swVersion() {
   const ctrl = navigator.serviceWorker?.controller;
   if (!ctrl) return 'dev';
@@ -1497,9 +1828,14 @@ async function settingsSheet() {
     title: 'Settings',
     body: `
       <label class="field"><span>Your name</span><input id="st-name" maxlength="20" placeholder="For the greeting" value="${esc(state.settings.name || '')}"></label>
+      <label class="field"><span>Your emoji (required for shared sprints)</span><select id="st-emoji">
+        <option value="">Choose an emoji</option>
+        ${[...new Set(['😎', '🦊', '🐱', '🐶', '🦁', '🐼', '🐸', '🚀', '🌟', '🍀', ...state.customEmojis, state.settings.emoji].filter(Boolean))].map((e) => `<option${e === state.settings.emoji ? ' selected' : ''}>${esc(e)}</option>`).join('')}
+      </select></label>
       <label class="field"><span>Currency</span><select id="st-cur">${CURRENCIES.map((c) => `<option ${c === state.settings.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       <label class="check"><input type="checkbox" id="st-sound" ${state.settings.sound !== false ? 'checked' : ''}><span>🔊 Sound effects</span></label>
       <div class="sheet-actions"><button class="btn primary grow" id="st-save">Save</button></div>
+      <button class="btn ghost block" id="st-cloud">Shared sprint · Firebase${shared ? ' (configured)' : ''}</button>
       <span class="lbl">Your data</span>
       <div class="card info-card">
         <p class="small">💾 Stored on this device in IndexedDB${persisted ? ' · <span class="pos">protected from auto-cleanup</span>' : ''}${est ? ` · ${(est.usage / 1024).toFixed(0)} KB used` : ''}.</p>
@@ -1509,6 +1845,7 @@ async function settingsSheet() {
         <button class="btn ghost" id="st-export">⬇️ Export backup</button>
         <label class="btn ghost file-btn">⬆️ Import backup<input type="file" id="st-import" accept="application/json,.json" hidden></label>
       </div>
+      <label class="btn ghost file-btn">Import shared sprint history<input type="file" id="st-history" accept="application/json,.json" hidden></label>
       <span class="lbl">App</span>
       <div class="two">
         <button class="btn ghost" id="st-update">🔄 Check for update</button>
@@ -1516,23 +1853,34 @@ async function settingsSheet() {
       </div>
       <p class="muted small center">SprintSaver v${esc(version)} · works offline</p>`,
     onMount: (el, close) => {
+      $('#st-cloud', el).onclick = () => { close(); firebaseSheet(); };
       $('#st-save', el).onclick = async () => {
-        state.settings = { ...state.settings, name: $('#st-name', el).value.trim(), currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
-        setSound(state.settings.sound);
-        await DB.setMeta('settings', state.settings);
-        close(); render(); sfx('coin'); toast('Settings saved', { type: 'success' });
+        const settings = { ...state.settings, name: $('#st-name', el).value.trim(), emoji: $('#st-emoji', el).value, currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
+        if (shared && (!settings.name || !parseEmoji(settings.emoji))) return toast('Shared mode requires a name and emoji', { type: 'warn' });
+        if (shared?.pending.length && settings.currency !== state.settings.currency) return toast('Sync queued changes before changing currency', { type: 'warn' });
+        try {
+          await DB.setMeta('settings', settings);
+          await load();
+          close(); render(); sfx('coin'); toast('Settings saved', { type: 'success' });
+        } catch (err) { toast(`Could not save settings: ${errorText(err)}`, { type: 'danger' }); }
       };
       // Preview the sound without committing the setting until Save.
       $('#st-sound', el).onchange = (e) => { if (e.target.checked) { setSound(true); sfx('coin'); setSound(state.settings.sound !== false); } };
       $('#st-export', el).onclick = async () => {
         const data = await DB.exportAll();
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `sprintsaver-backup-${today()}.json`;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        downloadFile(blob, `sprintsaver-backup-${today()}.json`);
         toast('Backup downloaded', { type: 'success' });
+      };
+      $('#st-history', el).onchange = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        e.target.value = '';
+        try {
+          if (file.size > 4_000_000) throw new Error('The sprint file is too large.');
+          await importHistory(readSprintFile(JSON.parse(await file.text())));
+          close();
+        } catch (err) { toast(`Import failed: ${errorText(err)}`, { type: 'danger', duration: 4500 }); }
       };
       $('#st-import', el).onchange = async (e) => {
         const file = e.target.files[0]; if (!file) return;
@@ -1556,7 +1904,10 @@ async function settingsSheet() {
       };
       $('#st-wipe', el).onclick = async () => {
         if (!(await confirmSheet({ title: 'Erase everything?', message: 'All sprints, expenses and items on this device will be deleted. Export a backup first if unsure.', ok: 'Erase', danger: true }))) return;
+        if (sharedBusy || shared?.pending.length) return toast('Finish syncing queued changes before erasing this device', { type: 'warn' });
         await DB.clearAll();
+        localStorage.removeItem(FIREBASE_CONFIG);
+        shared = null;
         await load();
         state.viewId = null; state.seenBadges = []; state.lastLevel = 1;
         close(); render(); toast('All data erased');
@@ -1673,6 +2024,8 @@ const actions = {
   'emoji-library': () => emojiLibrary(),
   badge: (d) => badgeSheet(d.id),
   settings: () => settingsSheet(),
+  firebase: () => firebaseSheet(),
+  'view-shared': () => showNewShared(),
   tab: (d) => setTab(d.tab),
   'stats-focus': (d) => { state.statsId = d.id; sfx('tab'); render({ animate: false }); },
 };
@@ -1753,12 +2106,33 @@ function hideSplash() {
     view.innerHTML = `<section class="card pad"><h2>Storage unavailable</h2><p class="muted">${esc(err.message || err)}. Private browsing can block IndexedDB.</p></section>`;
     return;
   }
+  try {
+    const config = localStorage.getItem(FIREBASE_CONFIG);
+    if (config) {
+      shared = new SharedStore(parseFirebaseConfig(config));
+      await shared.loadLocal();
+      addSharedToState();
+      if (shared.active?.currency === state.settings.currency) state.viewId = shared.active.sprint.id;
+    }
+  } catch (err) {
+    sharedError = `Could not load the Firebase connection: ${err?.message || err || 'Unknown error'}`;
+  }
   // Keep the splash up briefly so the logo animation reads, then reveal the app as it animates in.
   if (!reduceMotion()) await new Promise((r) => setTimeout(r, Math.max(0, 700 - performance.now())));
   render();
   hideSplash();
   registerSW();
   navigator.storage?.persist?.().catch(() => {});
+  if (sharedError) toast(esc(sharedError), { type: 'warn', duration: 5000 });
+  if (shared && !hasProfile()) toast('Save your name and emoji in Settings to sync shared sprints', { type: 'warn' });
+  if (shared && hasProfile()) {
+    void refreshShared();
+    addEventListener('online', () => {
+      if (!shared?.pending.length) return;
+      if (!shared.checked) void refreshShared();
+      else scheduleSync();
+    });
+  }
   await checkCompletedSprints();
   const params = new URLSearchParams(location.search);
   if (params.get('action') === 'add') {

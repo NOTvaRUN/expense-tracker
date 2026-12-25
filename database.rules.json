@@ -1,0 +1,15 @@
+{
+  "rules": {
+    "sprintChanges": {
+      "current": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['revision', 'sprintId', 'actor', 'changedAt']) &&
+          newData.child('revision').isNumber() &&
+          newData.child('sprintId').isString() &&
+          newData.child('actor').isString() &&
+          newData.child('changedAt').isNumber()"
+      }
+    }
+  }
+}
