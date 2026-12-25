@@ -1,0 +1,1762 @@
+import { DB } from './db.js';
+import * as Chart from './charts.js';
+import { confetti, coinBurst, countUp, odometer, flyTo, floatText, flash, replay, spotlight, spotlightIdle, sfx, setSound, initFx, reduceMotion } from './fx.js';
+
+/* ---------------------------------- helpers ---------------------------------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const haptic = (p = 8) => { try { navigator.vibrate && navigator.vibrate(p); } catch { /* unsupported */ } };
+const sum = (arr, f = (x) => x) => arr.reduce((s, x) => s + f(x), 0);
+const round2 = (n) => Math.round(n * 100) / 100;
+const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) && n >= 0 ? round2(n) : 0; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const pad = (n) => String(n).padStart(2, '0');
+const toStr = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const toDate = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const today = () => toStr(new Date());
+const addDays = (s, n) => { const d = toDate(s); d.setDate(d.getDate() + n); return toStr(d); };
+const addMonths = (s, n) => {
+  const d = toDate(s), day = d.getDate();
+  d.setDate(1); d.setMonth(d.getMonth() + n);
+  d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+  return toStr(d);
+};
+const diffDays = (a, b) => Math.round((toDate(b) - toDate(a)) / 86400000);
+const fmtD = (s, o = { day: 'numeric', month: 'short' }) => toDate(s).toLocaleDateString(undefined, o);
+const monthName = (s) => toDate(s).toLocaleDateString(undefined, { month: 'short', year: '2-digit' }).replace(' ', " '");
+
+const PALETTE = ['#3ef0b0', '#8b7bff', '#ffb547', '#ff6b9a', '#4cc9ff', '#f5d77a', '#ff7a45', '#b8f55b', '#c77dff', '#5eead4'];
+const EMOJIS = ['🍫', '🥤', '🍔', '🛒', '🚕', '🎮', '☕', '🍕', '🎬', '👕', '💡', '📱', '🏋️', '✈️', '🎁', '💊', '📚', '🐶', '⛽', '🍺', '💄', '🏠', '🧾', '💸'];
+const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'JPY', 'AUD', 'CAD', 'CHF'];
+const LEVELS = ['Rookie', 'Penny Pincher', 'Smart Spender', 'Budget Ninja', 'Vault Keeper', 'Money Monk', 'Wealth Wizard', 'Savings Legend'];
+
+// Keep flags, keycaps and joined emoji together in both the picker and toasts.
+const LEAD_EMOJI = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)/u;
+const emojiKey = (emoji) => emoji.replaceAll('\uFE0F', '');
+function parseEmoji(value) {
+  let emoji = value.trim();
+  if (/^(?:(?:U\+|0x)?[0-9a-f]{1,6})(?:\s+(?:U\+|0x)?[0-9a-f]{1,6})*$/i.test(emoji)) {
+    const points = emoji.split(/\s+/).map((part) => parseInt(part.replace(/^(?:U\+|0x)/i, ''), 16));
+    if (points.some((point) => point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF))) return null;
+    emoji = points.map((point) => String.fromCodePoint(point)).join('');
+  }
+  return LEAD_EMOJI.exec(emoji)?.[0] === emoji ? emoji : null;
+}
+
+/* ----------------------------------- state ----------------------------------- */
+const state = {
+  categories: [], sprints: [], expenses: [],
+  customEmojis: [],
+  settings: { currency: 'INR', name: '', sound: true },
+  viewId: null, tab: 'home', statsId: null,
+  seenBadges: [], lastLevel: 1,
+};
+let statCache = new Map();
+const dirty = () => { statCache = new Map(); };
+
+let nf, nfCompact, curSymbol;
+function setupMoney() {
+  const cur = state.settings.currency || 'INR';
+  const loc = cur === 'INR' ? 'en-IN' : undefined;
+  nf = new Intl.NumberFormat(loc, { style: 'currency', currency: cur, minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  nfCompact = new Intl.NumberFormat(loc, { style: 'currency', currency: cur, notation: 'compact', maximumFractionDigits: 1 });
+  curSymbol = nf.formatToParts(0).find((p) => p.type === 'currency')?.value || cur;
+}
+const money = (n) => nf.format(n);
+const moneyC = (n) => nfCompact.format(n);
+
+async function load() {
+  [state.categories, state.sprints, state.expenses] = await Promise.all([DB.all('categories'), DB.all('sprints'), DB.all('expenses')]);
+  state.settings = { ...state.settings, ...(await DB.getMeta('settings', {})) };
+  setSound(state.settings.sound !== false);
+  state.seenBadges = await DB.getMeta('badges', []);
+  state.lastLevel = await DB.getMeta('level', 1);
+  state.customEmojis = await DB.getMeta('customEmojis', []);
+  if (!(await DB.getMeta('seeded', false))) {
+    const seed = [['🍫', 'Chocolates'], ['🥤', 'Drinks'], ['🍔', 'Food'], ['🛒', 'Groceries'], ['🚕', 'Transport'], ['🎮', 'Fun']]
+      .map(([emoji, name], i) => ({ id: uid(), emoji, name, color: PALETTE[i], defaultAmount: 0, order: i, archived: false }));
+    await DB.putMany('categories', seed);
+    await DB.setMeta('seeded', true);
+    state.categories = seed;
+  }
+  state.categories.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  dirty();
+  setupMoney();
+}
+
+/* -------------------------------- computations ------------------------------- */
+const status = (s) => {
+  const t = today();
+  return s.endedManually ? 'completed' : t < s.start ? 'upcoming' : s.end && t > s.end ? 'completed' : 'active';
+};
+const sprintDates = (s, format) => s.end
+  ? `${fmtD(s.start, format)} – ${fmtD(s.end, format)}`
+  : `From ${fmtD(s.start, format)} · No end date`;
+const canEndSprint = (s) => !s.end && status(s) === 'active';
+const STATUS_LABEL = { active: 'Live', upcoming: 'Upcoming', completed: 'Completed' };
+const catById = (id) => state.categories.find((c) => c.id === id) || { id, name: 'Deleted item', emoji: '❔', color: '#777', archived: true };
+const sprintById = (id) => state.sprints.find((s) => s.id === id);
+const sprintsAsc = () => [...state.sprints].sort((a, b) => a.start.localeCompare(b.start));
+const sprintsDesc = () => sprintsAsc().reverse();
+
+const UNP_COLOR = '#a78bfa';
+// Unplanned = free-title expense, or spending on a global item that isn't in this sprint's plan.
+const expMeta = (e) => (e.unplanned ? { emoji: '🎲', name: e.title || 'Unplanned', color: UNP_COLOR } : catById(e.categoryId));
+const unpKey = (e) => expMeta(e).name.trim().toLowerCase();
+
+function stats(s) {
+  if (statCache.has(s.id)) return statCache.get(s.id);
+  const ex = state.expenses.filter((e) => e.sprintId === s.id);
+  const spent = round2(sum(ex, (e) => e.amount));
+  const alloc = {};
+  (s.allocations || []).forEach((a) => { if (a.amount > 0) alloc[a.categoryId] = a.amount; });
+  const allocated = round2(sum(Object.values(alloc)));
+  const isUnplanned = (e) => e.unplanned || !(e.categoryId in alloc);
+  const unplanned = ex.filter(isUnplanned);
+  const byCat = {};
+  ex.filter((e) => !isUnplanned(e)).forEach((e) => { byCat[e.categoryId] = (byCat[e.categoryId] || 0) + e.amount; });
+  const items = Object.keys(alloc).map((id) => {
+    const limit = alloc[id], sp = round2(byCat[id] || 0);
+    const pct = (sp / limit) * 100;
+    const st = sp > limit ? 'over' : pct >= 80 ? 'near' : 'ok';
+    return { id, cat: catById(id), limit, spent: sp, left: round2(limit - sp), pct, state: st, planned: true };
+  }).sort((a, b) => (b.limit - a.limit) || (b.spent - a.spent));
+  const groups = new Map();
+  unplanned.forEach((e) => {
+    const k = unpKey(e), m = expMeta(e);
+    const g = groups.get(k) || { key: k, title: m.name, emoji: m.emoji, color: m.color, total: 0, count: 0, isItem: !e.unplanned };
+    g.total = round2(g.total + e.amount); g.count++;
+    groups.set(k, g);
+  });
+  const unplannedTotal = round2(sum(unplanned, (e) => e.amount));
+
+  const st = status(s), t = today();
+  const totalDays = s.end ? diffDays(s.start, s.end) + 1 : null;
+  const elapsed = st === 'upcoming' ? 0 : st === 'completed' ? totalDays : diffDays(s.start, t) + 1;
+  const daysLeft = totalDays === null ? null : st === 'active' ? diffDays(t, s.end) + 1 : st === 'upcoming' ? totalDays : 0;
+  const remaining = round2(s.budget - spent);
+  const dayCount = totalDays ?? elapsed;
+  const daily = new Array(dayCount).fill(0);
+  ex.forEach((e) => {
+    if (!s.end && e.date > t) return;
+    daily[clamp(diffDays(s.start, e.date), 0, dayCount - 1)] += e.amount;
+  });
+  const spentDays = new Set(ex.map((e) => e.date));
+  let noSpendDays = 0;
+  const fullDays = st === 'active' ? elapsed - 1 : elapsed; // today isn't over yet
+  for (let i = 0; i < fullDays; i++) if (!spentDays.has(addDays(s.start, i))) noSpendDays++;
+  const pace = totalDays === null ? null : elapsed / totalDays;
+  const result = {
+    sprint: s, status: st, expenses: ex, spent, remaining, allocated, items, alloc,
+    unplanned, unplannedTotal, unplannedGroups: [...groups.values()].sort((a, b) => b.total - a.total),
+    buffer: round2(Math.max(0, s.budget - allocated)),
+    totalDays, elapsed, daysLeft, daily, noSpendDays,
+    rate: s.budget > 0 ? remaining / s.budget : 0,
+    spentPct: s.budget > 0 ? (spent / s.budget) * 100 : 0,
+    pacePct: pace === null ? null : pace * 100,
+    underPace: pace === null ? null : round2(s.budget * pace - spent),
+    safePerDay: daysLeft > 0 ? Math.max(0, remaining) / daysLeft : null,
+    overItems: items.filter((i) => i.state === 'over'),
+    nearItems: items.filter((i) => i.state === 'near'),
+  };
+  statCache.set(s.id, result);
+  return result;
+}
+
+// Unplanned titles across all sprints — reveals what keeps sneaking in every month.
+function unplannedHistory() {
+  const map = new Map();
+  for (const s of sprintsAsc()) {
+    for (const e of stats(s).unplanned) {
+      const k = unpKey(e), m = expMeta(e);
+      const r = map.get(k) || { key: k, sprints: new Set(), total: 0, count: 0, last: '', isItem: !e.unplanned };
+      r.sprints.add(s.id); r.total += e.amount; r.count++;
+      if (e.date >= r.last) Object.assign(r, { last: e.date, title: m.name, emoji: m.emoji, color: m.color, isItem: !e.unplanned, categoryId: e.categoryId });
+      map.set(k, r);
+    }
+  }
+  return [...map.values()]
+    .map((r) => ({ ...r, total: round2(r.total), nSprints: r.sprints.size, avg: round2(r.total / r.sprints.size) }))
+    .sort((a, b) => (b.nSprints - a.nSprints) || (b.total - a.total));
+}
+
+const BADGES = [
+  { id: 'first', icon: '🚀', name: 'Lift-off', desc: 'Create your first sprint' },
+  { id: 'log10', icon: '✍️', name: 'Tracker', desc: 'Log 10 expenses' },
+  { id: 'planner', icon: '🧩', name: 'Master Planner', desc: 'Split 100% of a sprint budget' },
+  { id: 'nospend', icon: '🧘', name: 'Zen Mode', desc: '3 no-spend days in one sprint' },
+  { id: 'under', icon: '🛡️', name: 'Shield Up', desc: 'Finish a sprint under budget' },
+  { id: 'perfect', icon: '🎯', name: 'Bullseye', desc: 'Finish a sprint with every item in limit' },
+  { id: 'nosurprise', icon: '🧭', name: 'No Surprises', desc: 'Finish a sprint with zero unplanned spend' },
+  { id: 'save20', icon: '💎', name: 'Diamond Hands', desc: 'Save 20% of a sprint budget' },
+  { id: 'save50', icon: '👑', name: 'Royal Saver', desc: 'Save 50% of a sprint budget' },
+  { id: 'streak3', icon: '🔥', name: 'On Fire', desc: '3 sprints under budget in a row' },
+  { id: 'log100', icon: '📒', name: 'Bookkeeper', desc: 'Log 100 expenses' },
+  { id: 'lvl5', icon: '⚡', name: 'Supercharged', desc: 'Reach level 5' },
+];
+
+function game() {
+  const all = sprintsAsc();
+  const done = all.filter((s) => status(s) === 'completed');
+  const f = { first: all.length > 0, log10: state.expenses.length >= 10, log100: state.expenses.length >= 100 };
+  let xp = state.expenses.length * 2 + all.length * 25;
+  let streak = 0, bestStreak = 0, saved = 0;
+  for (const s of done) {
+    const st = stats(s);
+    saved += st.remaining;
+    if (st.remaining >= 0) {
+      xp += 100 + Math.round(Math.max(0, st.rate) * 300);
+      streak++; f.under = true;
+      if (st.items.every((i) => i.state !== 'over')) f.perfect = true;
+      if (st.spent > 0 && st.unplannedTotal === 0) f.nosurprise = true;
+    } else streak = 0;
+    bestStreak = Math.max(bestStreak, streak);
+    xp += 15 * st.items.filter((i) => i.planned && i.spent <= i.limit).length;
+    if (st.rate >= 0.2) f.save20 = true;
+    if (st.rate >= 0.5) f.save50 = true;
+  }
+  for (const s of all) {
+    const st = stats(s);
+    if (s.budget > 0 && Math.abs(st.allocated - s.budget) < 0.01) f.planner = true;
+    if (st.noSpendDays >= 3) f.nospend = true;
+  }
+  f.streak3 = bestStreak >= 3;
+  const level = Math.floor((Math.sqrt(1 + (8 * xp) / 100) - 1) / 2) + 1;
+  f.lvl5 = level >= 5;
+  const base = (100 * (level - 1) * level) / 2, next = (100 * level * (level + 1)) / 2;
+  return {
+    xp, level, name: LEVELS[Math.min(level - 1, LEVELS.length - 1)],
+    progress: ((xp - base) / (next - base)) * 100, toNext: next - xp,
+    streak, bestStreak, saved: round2(saved), doneCount: done.length,
+    badges: BADGES.map((b) => ({ ...b, unlocked: !!f[b.id] || state.seenBadges.includes(b.id) })),
+  };
+}
+
+// "Saver score" 300–900, inspired by credit scores: savings rate + item discipline.
+function saverScore() {
+  const done = state.sprints.filter((s) => status(s) === 'completed').map(stats);
+  let pool = done;
+  if (!pool.length) {
+    const act = state.sprints.map(stats).find((st) => st.status === 'active' && st.totalDays !== null);
+    if (!act) return null;
+    const projected = (act.spent / act.elapsed) * act.totalDays;
+    pool = [{ ...act, rate: act.sprint.budget ? (act.sprint.budget - projected) / act.sprint.budget : 0 }];
+  }
+  const avgRate = sum(pool, (p) => clamp(p.rate, -1, 1)) / pool.length;
+  const planned = pool.flatMap((p) => p.items.filter((i) => i.planned));
+  const discipline = planned.length ? planned.filter((i) => i.spent <= i.limit).length / planned.length : 0.5;
+  const raw = 0.65 * clamp((avgRate + 0.1) / 0.4, 0, 1) + 0.35 * discipline;
+  return Math.round(300 + 600 * clamp(raw, 0, 1));
+}
+const scoreLabel = (s) => (s < 500 ? 'Needs work' : s < 650 ? 'Getting there' : s < 780 ? 'Great' : 'Elite');
+const scoreTier = (s) => (s < 500 ? 1 : s < 650 ? 2 : s < 780 ? 3 : 4);
+
+// Each finished sprint is a "stage" worth up to 3 stars, one per objective met.
+const objectives = (st) => [
+  { label: 'Finish under budget', done: st.remaining >= 0 },
+  { label: 'Keep every item in its limit', done: st.items.every((i) => i.state !== 'over') },
+  { label: 'Save 20% or more of the budget', done: st.rate >= 0.2 },
+];
+const starCount = (st) => objectives(st).filter((o) => o.done).length;
+const STAR_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6l2.83 5.97 6.55.78-4.85 4.47 1.29 6.47L12 17.06 6.18 20.3l1.29-6.47L2.62 9.35l6.55-.78z"/></svg>';
+const starsHtml = (n, cls = '') => `<span class="stars-row ${cls}" role="img" aria-label="${n} of 3 stars">${[0, 1, 2].map((i) => `<i class="${i < n ? 'on' : ''}" style="--n:${i}">${STAR_SVG}</i>`).join('')}</span>`;
+const sectionH = (ico, title, side = '') => `<div class="section-h"><h2><span class="sh-ico" aria-hidden="true">${ico}</span>${title}</h2>${side}</div>`;
+const pageH = (ico, title, sub) => `<div class="page-h"><span class="page-ico" aria-hidden="true">${ico}</span><div><h1>${title}</h1><p class="muted">${sub}</p></div></div>`;
+
+function pickCurrent() {
+  const live = state.sprints.find((s) => status(s) === 'active');
+  if (live) return live;
+  const past = state.sprints.filter((s) => status(s) === 'completed').sort((a, b) => b.end.localeCompare(a.end))[0];
+  return past || sprintsAsc().find((s) => status(s) === 'upcoming') || null;
+}
+const viewSprint = () => sprintById(state.viewId) || pickCurrent();
+
+function mood(st) {
+  if (st.status === 'upcoming') return '🌱';
+  if (st.remaining < 0) return '😱';
+  if (st.status === 'completed') return '🏆';
+  if (st.overItems.length) return '😬';
+  if (st.pacePct === null) return '😎';
+  if (st.spentPct > st.pacePct + 10) return '🤔';
+  if (st.spentPct < st.pacePct - 10) return '🤩';
+  return '😎';
+}
+
+function motivation(st) {
+  if (st.status === 'upcoming') return `Starts in ${diffDays(today(), st.sprint.start)} day(s). Plan like a pro.`;
+  if (st.status === 'completed') return st.remaining >= 0 ? `You saved ${money(st.remaining)} this sprint. Legendary!` : `Overspent by ${money(-st.remaining)}. Fresh sprint, fresh start 💪`;
+  if (st.remaining < 0) return 'Damage control mode — every coin saved now still counts.';
+  if (st.underPace === null) return 'Your sprint, your finish line. Keep saving at your own pace.';
+  if (st.underPace >= 0) return `${money(Math.round(st.underPace))} under pace. Future you says thanks 🙌`;
+  return `${money(Math.round(-st.underPace))} ahead of pace — slow down a little 🐢`;
+}
+
+/* ---------------------------------- render ----------------------------------- */
+const view = $('#view');
+const TAB_ORDER = ['home', 'stats', 'sprints', 'items'];
+let heroPrev = { key: null, v: null };
+
+function render({ animate = true, dir = 0 } = {}) {
+  setupMoney();
+  const g = game();
+  renderHeader(g);
+  view.innerHTML = { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
+  [...view.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 10)));
+  view.style.setProperty('--dir', dir);
+  // Quiet re-renders (after logging/editing) skip the entrance stagger so feedback effects stand out.
+  view.classList.remove('enter');
+  if (animate) { void view.offsetWidth; view.classList.add('enter'); }
+  const odo = $('[data-odo]', view);
+  if (odo) {
+    const v = Number(odo.dataset.odo), key = odo.dataset.key;
+    odometer(odo, v, money, !animate && heroPrev.key === key ? heroPrev.v : null);
+    heroPrev = { key, v };
+  }
+  countUp(view, money);
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
+  moveTabGlow();
+  checkAchievements(g);
+}
+
+function renderHeader(g) {
+  const h = new Date().getHours();
+  const [ico, hi] = h < 5 ? ['🌙', 'Up late'] : h < 12 ? ['☀️', 'Good morning'] : h < 17 ? ['🌤️', 'Good afternoon'] : ['🌆', 'Good evening'];
+  $('#greeting').textContent = `${ico} ${state.settings.name ? `${hi}, ${state.settings.name}` : hi}`;
+  const s = viewSprint();
+  $('#sprint-title').textContent = s ? s.name : 'SprintSaver';
+  const pill = $('#lvl-pill');
+  if (!pill.firstElementChild) {
+    pill.innerHTML = `<span class="lvl-orb"><svg viewBox="0 0 38 38" aria-hidden="true"><circle class="lvl-track" cx="19" cy="19" r="17"/>
+      <circle class="lvl-prog" cx="19" cy="19" r="17" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/></svg><b></b></span>
+      <span class="lvl-meta"><small>Level</small><i></i></span>`;
+  }
+  const prog = $('.lvl-prog', pill), off = 100 - clamp(g.progress, 0, 100);
+  requestAnimationFrame(() => { prog.style.strokeDashoffset = off; });
+  $('.lvl-orb b', pill).textContent = g.level;
+  $('.lvl-meta i', pill).textContent = `${g.xp.toLocaleString()} XP`;
+  pill.setAttribute('aria-label', `Level ${g.level}, ${g.xp} XP. Open dashboard`);
+}
+
+let glowX = null;
+function moveTabGlow(instant = false) {
+  const active = $('.tab.active'), glow = $('.tab-glow');
+  if (!active || !glow) return;
+  const x = active.offsetLeft, to = `translateX(${x}px)`;
+  glow.style.width = `${active.offsetWidth}px`;
+  if (!instant && glowX !== null && glowX !== x && !reduceMotion()) {
+    // Squash-and-stretch slide between tabs.
+    glow.animate([
+      { transform: `translateX(${glowX}px)` },
+      { transform: `translateX(${(glowX + x) / 2}px) scale(1.3, .8)`, offset: 0.45 },
+      { transform: to },
+    ], { duration: 520, easing: 'cubic-bezier(.3,1.35,.5,1)' });
+  }
+  glow.style.transform = to;
+  glowX = x;
+}
+
+function emptyHome() {
+  return `
+  <section class="card hero empty">
+    <div class="hero-fx" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="empty-art" aria-hidden="true">🚀</div>
+    <h1>Start your first sprint</h1>
+    <p class="muted">Pick your own start and end dates, set a budget and split it into items. Spend smart, save more, level up.</p>
+    <button class="btn primary block" data-act="new-sprint">Create a sprint 🚀</button>
+  </section>
+  ${sectionH('🗺️', 'Your first quests')}
+  <section class="card steps">
+    <div class="step"><span>1</span><div><b>Set a sprint</b><p class="muted">Like a month, but on your terms — e.g. 25th to 24th.</p></div></div>
+    <div class="step"><span>2</span><div><b>Split your budget</b><p class="muted">₹500 chocolates, ₹500 drinks… from your global item list.</p></div></div>
+    <div class="step"><span>3</span><div><b>Log &amp; level up</b><p class="muted">Stay within limits to earn XP, badges, stars and a higher Saver Score.</p></div></div>
+  </section>`;
+}
+
+function itemCard(i, k = 0) {
+  const color = i.state === 'over' ? 'var(--danger)' : i.state === 'near' ? 'var(--amber)' : i.cat.color;
+  const leftTxt = i.state === 'over' ? `Over by ${money(-i.left)}` : `${money(i.left)} left`;
+  return `<button class="item-card ${i.state}" data-act="add-expense" data-cat="${i.id}" style="--accent:${i.cat.color};--k:${Math.min(k, 8)}" aria-label="${esc(i.cat.name)}: ${money(i.spent)} of ${money(i.limit)}. Log expense">
+    ${i.state === 'over' ? '<span class="item-flag" aria-hidden="true">!</span>' : '<span class="item-plus" aria-hidden="true">+</span>'}
+    <div class="item-ring">${Chart.ring(i.pct, { color })}<span class="item-emoji">${esc(i.cat.emoji)}</span></div>
+    <div class="item-name">${esc(i.cat.name)}</div>
+    <div class="item-amt"><b>${money(i.spent)}</b><span>/ ${money(i.limit)}</span></div>
+    <div class="item-left">${leftTxt}</div>
+  </button>`;
+}
+
+function txList(expenses, limit = Infinity) {
+  if (!expenses.length) return '<p class="muted center pad">No expenses yet. Tap ＋ to log one.</p>';
+  const sorted = [...expenses].sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0)).slice(0, limit);
+  const groups = {};
+  sorted.forEach((e) => { (groups[e.date] = groups[e.date] || []).push(e); });
+  const t = today(), y = addDays(t, -1);
+  let k = 0;
+  return Object.entries(groups).map(([d, list]) => `
+    <div class="tx-group">
+      <div class="tx-date"><span>${d === t ? 'Today' : d === y ? 'Yesterday' : fmtD(d, { weekday: 'short', day: 'numeric', month: 'short' })}</span><span>${money(sum(list, (e) => e.amount))}</span></div>
+      ${list.map((e) => { const c = expMeta(e); return `
+        <button class="tx" data-act="edit-expense" data-id="${e.id}" style="--accent:${c.color};--k:${Math.min(k++, 12)}">
+          <span class="tx-ico">${esc(c.emoji)}</span>
+          <span class="tx-main"><b>${esc(c.name)}${e.unplanned ? '<i class="tag-unp">Unplanned</i>' : ''}</b>${e.note ? `<small>${esc(e.note)}</small>` : ''}</span>
+          <span class="tx-amt">−${money(e.amount)}</span>
+        </button>`; }).join('')}
+    </div>`).join('');
+}
+
+function renderHome(g) {
+  const s = viewSprint();
+  if (!s) return emptyHome();
+  const st = stats(s);
+  const over = st.remaining < 0;
+  const meterCls = over ? 'over' : st.pacePct !== null && st.spentPct > st.pacePct + 10 ? 'warn' : '';
+  const alerts = [];
+  if (over) alerts.push(`<div class="alert danger shake-once"><span class="alert-ico">🚨</span><div><b>Sprint budget exceeded</b><p>You're ${money(-st.remaining)} over your ${money(s.budget)} budget.</p></div></div>`);
+  if (st.overItems.length) alerts.push(`<div class="alert warn"><span class="alert-ico">⚠️</span><div><b>${st.overItems.length} item${st.overItems.length > 1 ? 's' : ''} over limit</b><p>${st.overItems.map((i) => `${esc(i.cat.emoji)} ${esc(i.cat.name)} <span class="neg">+${money(-i.left)}</span>`).join(' · ')}</p></div></div>`);
+  if (!over && st.nearItems.length) alerts.push(`<div class="alert info"><span class="alert-ico">👀</span><div><b>Almost there</b><p>${st.nearItems.map((i) => `${esc(i.cat.emoji)} ${esc(i.cat.name)} (${Math.round(i.pct)}%)`).join(' · ')}</p></div></div>`);
+  if (s.budget > 0 && st.allocated > s.budget) alerts.push(`<div class="alert info"><span class="alert-ico">🧮</span><div><b>Plan exceeds budget</b><p>Items add up to ${money(st.allocated)} — ${money(st.allocated - s.budget)} more than the budget.</p></div></div>`);
+
+  // Main figure ignores unplanned spend; the secondary row shows what's left once unplanned is deducted.
+  const plannedSpent = round2(st.spent - st.unplannedTotal);
+  const mainLeft = round2(s.budget - plannedSpent);
+  const mainOver = mainLeft < 0;
+  const hasUnp = st.unplannedTotal > 0;
+  const plannedPct = s.budget > 0 ? Math.min(100, (plannedSpent / s.budget) * 100) : 0;
+  const unpPct = s.budget > 0 ? Math.min(100 - plannedPct, (st.unplannedTotal / s.budget) * 100) : 0;
+  const heroLabel = st.status === 'completed' ? (mainOver ? 'Overspent by' : 'You saved') : mainOver ? 'Over budget by' : 'Left to spend';
+  const safe = st.status === 'active' && st.safePerDay !== null
+    ? `<div class="safe"><span class="safe-ico" aria-hidden="true">🎯</span><span class="safe-txt"><small>Daily quest</small>Safe to spend today</span><b>${money(st.safePerDay)}</b></div>`
+    : st.status === 'upcoming' ? `<div class="safe"><span class="safe-ico" aria-hidden="true">⏳</span><span class="safe-txt"><small>Get ready</small>Sprint starts</span><b>${fmtD(s.start, { weekday: 'short', day: 'numeric', month: 'short' })}</b></div>` : '';
+  const stars = st.status === 'completed' ? starsHtml(starCount(st)) : '';
+
+  return `
+  <section class="card hero ${over ? 'is-over' : ''}">
+    <div class="hero-fx" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="hero-top">
+      <span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>
+      ${stars || `<span class="hero-dates">📅 ${sprintDates(s)}</span>`}
+    </div>
+    <p class="eyebrow">${heroLabel}${hasUnp ? ' <span class="excl">excl. unplanned</span>' : ''}</p>
+    <h1 class="big ${mainOver ? 'neg' : ''}" data-odo="${Math.abs(mainLeft)}" data-key="${s.id}">${money(0)}</h1>
+    ${hasUnp ? `<div class="hero-unp">
+      <div><small>🎲 Unplanned</small><b class="unp-txt" data-count="${st.unplannedTotal}">${money(0)}</b></div>
+      <span class="hero-unp-arrow" aria-hidden="true">→</span>
+      <div><small>${st.remaining < 0 ? 'Over after unplanned' : st.status === 'completed' ? 'Saved after unplanned' : 'Left after unplanned'}</small>
+        <b class="${st.remaining < 0 ? 'neg' : 'pos'}" data-count="${Math.abs(st.remaining)}">${money(0)}</b></div>
+    </div>` : ''}
+    <div class="meter" role="progressbar" aria-label="Budget used" aria-valuenow="${Math.round(st.spentPct)}" aria-valuemin="0" aria-valuemax="100">
+      <span class="${meterCls}" style="--w:${plannedPct}%"></span>
+      ${unpPct > 0 ? `<span class="unp-seg" style="left:${plannedPct}%;--w:${unpPct}%"></span>` : ''}
+      ${st.status === 'active' && st.pacePct !== null ? `<i class="pace" style="left:${st.pacePct}%" title="Ideal pace"></i>` : ''}
+    </div>
+    <div class="hero-stats">
+      <div><span class="hs-ico" aria-hidden="true">💸</span><small>${hasUnp ? 'Planned spent' : 'Spent'}</small><b data-count="${plannedSpent}">${money(0)}</b></div>
+      <div><span class="hs-ico" aria-hidden="true">💰</span><small>Budget</small><b>${money(s.budget)}</b></div>
+      <div><span class="hs-ico" aria-hidden="true">${s.endedManually ? '🏁' : '⏳'}</span>${s.endedManually
+        ? `<small>Ended</small><b>${fmtD(s.end)}</b>`
+        : `<small>${s.end ? 'Days left' : 'Days elapsed'}</small><b data-count="${st.daysLeft ?? st.elapsed}" data-fmt="int">0</b>`}</div>
+    </div>
+    ${safe}
+    ${canEndSprint(s) ? `<div class="safe sprint-finish">
+      <span class="safe-ico" aria-hidden="true">🏁</span>
+      <span class="safe-txt"><small>Open-ended sprint</small>Finish when you're ready</span>
+      <button class="mini" data-act="end-sprint" data-id="${s.id}">End sprint</button>
+    </div>` : ''}
+  </section>
+  ${alerts.join('')}
+  <section class="card level-card" data-act="tab" data-tab="stats" role="button" tabindex="0" aria-label="Level ${g.level} ${esc(g.name)}. Open dashboard">
+    <div class="avatar">
+      ${Chart.ring(g.progress, { size: 66, stroke: 5, color: 'var(--gold)' })}
+      <span class="mood" aria-hidden="true">${mood(st)}</span>
+      <span class="avatar-lv">${g.level}</span>
+    </div>
+    <div class="lvl-info">
+      <div class="lvl-row"><b>${g.name}</b><span class="xp-txt">${g.xp.toLocaleString()} XP</span></div>
+      <div class="xpbar"><span style="--w:${g.progress}%"></span></div>
+      <span class="xp-next">${g.toNext.toLocaleString()} XP to Lv ${g.level + 1}</span>
+      <p class="motto">${motivation(st)}</p>
+    </div>
+    ${g.streak ? `<div class="streak" title="Sprints under budget in a row"><span class="flame" aria-hidden="true">🔥</span><b>${g.streak}</b><small>streak</small></div>` : ''}
+  </section>
+  ${sectionH('🎒', 'Items', `<button class="link" data-act="edit-sprint" data-id="${s.id}">✏️ Edit plan</button>`)}
+  ${st.items.length
+    ? `<section class="items-grid">${st.items.map(itemCard).join('')}</section>`
+    : `<section class="card center pad"><p class="muted">No items planned for this sprint yet.</p><br><button class="btn ghost" data-act="edit-sprint" data-id="${s.id}">Split budget into items</button></section>`}
+  ${sectionH('🎲', 'Unplanned', '<button class="link" data-act="add-unplanned">＋ Add</button>')}
+  ${unplannedCard(st)}
+  ${sectionH('📜', 'Activity', st.expenses.length > 15 ? `<button class="link" data-act="all-tx" data-id="${s.id}">See all</button>` : '')}
+  <section class="card tx-card">${txList(st.expenses, 15)}</section>`;
+}
+
+function unplannedCard(st) {
+  if (!st.unplanned.length) {
+    return `<section class="card unp-card empty-unp" data-act="add-unplanned">
+      <span class="unp-big-ico">🧭</span>
+      <div><b>No surprises so far</b><p class="muted small">Life happens — log anything you didn't plan for here. It counts toward the sprint total without breaking your item limits.</p></div>
+    </section>`;
+  }
+  const hist = new Map(unplannedHistory().map((r) => [r.key, r]));
+  const beyond = round2(st.unplannedTotal - st.buffer);
+  const pctOfSpent = st.spent ? Math.round((st.unplannedTotal / st.spent) * 100) : 0;
+  const bufPct = st.buffer ? Math.min(100, (st.unplannedTotal / st.buffer) * 100) : 100;
+  return `<section class="card unp-card">
+    <div class="unp-head">
+      <div><small class="eyebrow">This sprint</small><b data-count="${st.unplannedTotal}">${money(0)}</b>
+        <span class="muted small">${st.unplanned.length} entr${st.unplanned.length === 1 ? 'y' : 'ies'} · ${pctOfSpent}% of spending</span></div>
+      <span class="unp-big-ico">🎲</span>
+    </div>
+    <div class="meter sm unp"><span class="${beyond > 0 ? 'warn' : ''}" style="--w:${bufPct}%"></span></div>
+    <p class="small ${beyond > 0 ? 'amber' : 'muted'}">${st.buffer > 0
+      ? (beyond > 0 ? `${money(beyond)} beyond your ${money(st.buffer)} unplanned buffer — it's eating into planned money.` : `Covered by your ${money(st.buffer)} unplanned buffer (${money(-beyond)} spare).`)
+      : 'Tip: leave part of the budget unsplit to create an unplanned buffer.'}</p>
+    <div class="unp-list">${st.unplannedGroups.map((g) => {
+      const h = hist.get(g.key);
+      return `<button class="unp-row" data-act="unp-group" data-key="${esc(g.key)}" style="--accent:${g.color}">
+        <span class="tx-ico">${esc(g.emoji)}</span>
+        <span class="tx-main"><b>${esc(g.title)}</b><small>${g.count}× this sprint${g.isItem ? ' · not in plan' : ''}</small></span>
+        ${h && h.nSprints > 1 ? `<span class="tag-rec" title="Seen in ${h.nSprints} sprints">↻ ${h.nSprints}</span>` : ''}
+        <span class="tx-amt">${money(g.total)}</span>
+      </button>`;
+    }).join('')}</div>
+  </section>`;
+}
+
+function renderStats(g) {
+  if (!state.sprints.length) return emptyHome();
+  const asc = sprintsAsc();
+  const all = asc.map(stats);
+  const done = all.filter((x) => x.status === 'completed');
+  const score = saverScore();
+  const totalSpent = sum(all, (x) => x.spent);
+  const avgRate = done.length ? sum(done, (x) => x.rate) / done.length : null;
+  const best = done.length ? done.reduce((a, b) => (b.remaining > a.remaining ? b : a)) : null;
+  const focus = sprintById(state.statsId) || viewSprint();
+  const fs = stats(focus);
+  const showIdeal = !!focus.end && !focus.endedManually;
+  const recent = all.slice(-8);
+  const shortLabel = (x) => (x.sprint.name.length > 7 ? x.sprint.name.slice(0, 6) + '…' : x.sprint.name);
+  const segs = fs.items.filter((i) => i.spent > 0).map((i) => ({ value: i.spent, color: i.cat.color, label: i.cat.name, emoji: i.cat.emoji }));
+  if (fs.unplannedTotal > 0) segs.push({ value: fs.unplannedTotal, color: UNP_COLOR, label: 'Unplanned', emoji: '🎲' });
+  const cumulative = [];
+  fs.daily.slice(0, Math.max(fs.elapsed, 0)).reduce((acc, v) => { acc += v; cumulative.push(round2(acc)); return acc; }, 0);
+
+  const unpTotal = round2(sum(all, (x) => x.unplannedTotal));
+  const unpShare = totalSpent ? Math.round((unpTotal / totalSpent) * 100) : 0;
+  const history = unplannedHistory();
+  const recurring = history.filter((r) => r.nSprints > 1);
+  // Trend: latest sprint (projected if still running) vs the average of earlier ones.
+  const started = all.filter((x) => x.elapsed > 0);
+  const lastS = started[started.length - 1];
+  const prevS = started.slice(0, -1);
+  let trend = null;
+  if (lastS && prevS.length) {
+    const prevAvg = sum(prevS, (x) => x.unplannedTotal) / prevS.length;
+    const live = lastS.status === 'active';
+    // A live sprint is only projected after a week of data; before that, only flag if it has already overtaken the average.
+    const canProject = live && lastS.totalDays !== null && lastS.elapsed >= 7;
+    const lastVal = canProject ? (lastS.unplannedTotal / lastS.elapsed) * lastS.totalDays : lastS.unplannedTotal;
+    if (lastVal > prevAvg * 1.1 + 0.01) trend = 'up';
+    else if (!live || canProject) trend = lastVal < prevAvg * 0.9 ? 'down' : 'flat';
+  }
+  const trendChip = trend === 'up' ? '<span class="chip trend-up">▲ Piling up</span>' : trend === 'down' ? '<span class="chip trend-down">▼ Easing</span>' : trend === 'flat' ? '<span class="chip">● Steady</span>' : '';
+  const globalNames = new Set(state.categories.map((c) => c.name.trim().toLowerCase()));
+
+  return `
+  ${pageH('📊', 'Dashboard', 'Your money game, at a glance.')}
+  <section class="card score-card">
+    <p class="eyebrow">Saver Score</p>
+    <div class="gauge-wrap">${Chart.gauge(score)}
+      <div class="gauge-center"><b ${score ? `data-count="${score}" data-fmt="int"` : ''}>${score ? 300 : '—'}</b>${score ? `<span class="tier tier-${scoreTier(score)}">${scoreLabel(score)}</span>` : '<span>Finish a sprint to unlock</span>'}</div>
+    </div>
+    <div class="gauge-scale"><span>300</span><span>900</span></div>
+  </section>
+  <section class="kpis">
+    <div class="kpi card" style="--k:0"><span class="kpi-ico" aria-hidden="true">💰</span><small>Lifetime saved</small><b class="${g.saved < 0 ? 'neg' : 'pos'}" data-count="${Math.abs(g.saved)}">${money(0)}</b><span class="muted small">${g.saved < 0 ? 'net overspent' : `${g.doneCount} completed sprint${g.doneCount === 1 ? '' : 's'}`}</span></div>
+    <div class="kpi card" style="--k:1"><span class="kpi-ico" aria-hidden="true">💸</span><small>Total spent</small><b data-count="${totalSpent}">${money(0)}</b><span class="muted small">across ${all.length} sprint${all.length === 1 ? '' : 's'}</span></div>
+    <div class="kpi card" style="--k:2"><span class="kpi-ico" aria-hidden="true">📈</span><small>Avg savings rate</small><b class="${avgRate != null && avgRate < 0 ? 'neg' : ''}">${avgRate == null ? '—' : `${Math.round(avgRate * 100)}%`}</b><span class="muted small">completed sprints</span></div>
+    <div class="kpi card" style="--k:3"><span class="kpi-ico" aria-hidden="true">🏆</span><small>Best sprint</small><b>${best ? esc(best.sprint.name) : '—'}</b><span class="muted small">${best ? `saved ${money(best.remaining)}` : 'finish one to see'}</span></div>
+    <div class="kpi card unp-kpi" style="--k:4"><span class="kpi-ico" aria-hidden="true">🎲</span><small>Unplanned total</small><b data-count="${unpTotal}">${money(0)}</b><span class="muted small">${unpShare}% of all spending</span></div>
+    <div class="kpi card unp-kpi" style="--k:5"><span class="kpi-ico" aria-hidden="true">🔁</span><small>Recurring unplanned</small><b>${recurring.length}</b><span class="muted small">title${recurring.length === 1 ? '' : 's'} in 2+ sprints</span></div>
+  </section>
+  <section class="card chart-card">
+    <div class="chart-h"><h3>Budget vs spent</h3><div class="legend-inline"><i style="--c:#8b7bff"></i>Budget<i style="--c:#3ef0b0"></i>Spent</div></div>
+    ${Chart.bars(recent.map((x) => ({ label: shortLabel(x), budget: x.sprint.budget, spent: x.spent, active: x.status === 'active' })), { fmt: moneyC })}
+  </section>
+  <section class="card chart-card">
+    <div class="chart-h"><h3>Savings per sprint</h3><span class="muted small">budget − spent</span></div>
+    ${Chart.savingsBars(recent.map((x) => ({ label: shortLabel(x), value: x.remaining })), { fmt: moneyC })}
+  </section>
+  <section class="card chart-card">
+    <div class="chart-h"><h3>Unplanned per sprint</h3>${trendChip}</div>
+    ${unpTotal > 0
+      ? Chart.savingsBars(recent.map((x) => ({ label: shortLabel(x), value: x.unplannedTotal })), { fmt: moneyC, color: UNP_COLOR, label: 'Unplanned spending per sprint' })
+      : '<p class="muted center pad">No unplanned spending yet — nice discipline 🧭</p>'}
+    <div class="mini-stats">
+      <div><small>Lifetime</small><b>${moneyC(unpTotal)}</b></div>
+      <div><small>Share</small><b>${unpShare}%</b></div>
+      <div><small>Avg / sprint</small><b>${money(Math.round(started.length ? unpTotal / started.length : 0))}</b></div>
+    </div>
+  </section>
+  ${sectionH('🔁', 'Unplanned titles', '<span class="muted small">↻ = sprints seen in</span>')}
+  <section class="card list recurring">${history.length ? history.slice(0, 12).map((r) => `
+    <div class="rec-row" style="--accent:${r.color}">
+      <span class="tx-ico">${esc(r.emoji)}</span>
+      <span class="tx-main"><b>${esc(r.title)}${r.nSprints > 1 ? '<i class="tag-rec">Recurring</i>' : ''}</b>
+        <small>↻ ${r.nSprints} of ${started.length || 1} sprints · ${r.count}× · avg ${money(Math.round(r.avg))}/sprint</small></span>
+      <span class="rec-side"><b>${moneyC(r.total)}</b>${r.nSprints > 1
+        ? (r.isItem || globalNames.has(r.key)
+          ? `<button class="mini" data-act="plan-unp" data-key="${esc(r.key)}">Add to plan</button>`
+          : `<button class="mini" data-act="plan-unp" data-key="${esc(r.key)}">Make it an item</button>`)
+        : ''}</span>
+    </div>`).join('') : '<p class="muted center pad">Unplanned titles you log will be tracked here, so you can spot what keeps coming back every sprint.</p>'}
+    ${recurring.length ? `<p class="hint pad-top">💡 ${recurring.length} unplanned expense${recurring.length === 1 ? ' keeps' : 's keep'} coming back. Planning ${recurring.length === 1 ? 'it' : 'them'} turns surprises into budget.</p>` : ''}
+  </section>
+  ${sectionH('🔍', 'Sprint deep-dive')}
+  <div class="chips-scroll">${sprintsDesc().map((s) => `<button class="pick ${s.id === focus.id ? 'on' : ''}" data-act="stats-focus" data-id="${s.id}">${esc(s.name)}</button>`).join('')}</div>
+  <section class="card chart-card">
+    <div class="chart-h"><h3>Where it went</h3><span class="muted small">${esc(focus.name)}</span></div>
+    ${segs.length ? `<div class="donut-row">
+      ${Chart.donut(segs, { center: `<small>Spent</small><b>${moneyC(fs.spent)}</b><small>${Math.round(fs.spentPct)}% of budget</small>` })}
+      <ul class="legend">${segs.sort((a, b) => b.value - a.value).map((x) => `<li><i style="--c:${x.color}"></i><span>${esc(x.emoji)} ${esc(x.label)}</span><b>${Math.round((x.value / fs.spent) * 100)}%</b></li>`).join('')}</ul>
+    </div>` : '<p class="muted center pad">No spending in this sprint yet.</p>'}
+  </section>
+  <section class="card chart-card">
+    <div class="chart-h"><h3>Spending pace</h3><span class="muted small">${showIdeal ? 'dashed = ideal' : 'actual spending'}</span></div>
+    ${fs.elapsed > 0 ? Chart.burn({ days: fs.totalDays ?? fs.elapsed, budget: focus.budget, cumulative, fmt: moneyC, showIdeal }) : '<p class="muted center pad">Sprint hasn\'t started yet.</p>'}
+    <div class="mini-stats four">
+      <div><small>Avg / day</small><b>${money(fs.elapsed ? round2(fs.spent / fs.elapsed) : 0)}</b></div>
+      <div><small>No-spend days</small><b>${fs.noSpendDays}</b></div>
+      <div><small>Items in limit</small><b>${fs.items.filter((i) => i.state !== 'over').length}/${fs.items.length}</b></div>
+      <div><small>Unplanned</small><b class="unp-txt">${money(fs.unplannedTotal)}</b></div>
+    </div>
+  </section>
+  ${sectionH('🏅', 'Achievements', `<span class="chip">${g.badges.filter((b) => b.unlocked).length}/${g.badges.length}</span>`)}
+  <section class="badges">${g.badges.map((b, k) => `
+    <button class="badge ${b.unlocked ? 'on' : ''}" data-act="badge" data-id="${b.id}" style="--k:${k}" aria-label="${esc(b.name)}: ${esc(b.desc)}${b.unlocked ? '' : ' (locked)'}">
+      <span class="medal"><span class="medal-ico">${b.icon}</span>${b.unlocked ? '' : '<span class="medal-lock" aria-hidden="true">🔒</span>'}</span>
+      <b>${b.name}</b><small>${b.desc}</small></button>`).join('')}
+  </section>
+  ${sectionH('🗂️', 'All sprints')}
+  <section class="card table-card">
+    <table><thead><tr><th>Sprint</th><th>Budget</th><th>Spent</th><th>Saved</th></tr></thead>
+    <tbody>${[...all].reverse().map((x) => `<tr data-act="stats-focus" data-id="${x.sprint.id}">
+      <td><b>${esc(x.sprint.name)}</b><small>${sprintDates(x.sprint)}</small>${x.status === 'completed' ? starsHtml(starCount(x), 'sm') : ''}</td>
+      <td>${moneyC(x.sprint.budget)}</td><td>${moneyC(x.spent)}${x.unplannedTotal ? `<small class="unp-txt">🎲 ${moneyC(x.unplannedTotal)}</small>` : ''}</td>
+      <td class="${x.remaining < 0 ? 'neg' : 'pos'}">${moneyC(x.remaining)}<small>${Math.round(x.rate * 100)}%</small></td></tr>`).join('')}</tbody></table>
+  </section>`;
+}
+
+function renderSprints() {
+  const cur = viewSprint();
+  const list = sprintsDesc();
+  return `
+  ${pageH('🗓️', 'Sprints', 'Your budget cycles — you decide where each one starts and ends.')}
+  <div class="actions-row">
+    <button class="btn primary" data-act="new-sprint">＋ New sprint</button>
+    ${cur ? `<button class="btn ghost" data-act="dup-sprint" data-id="${cur.id}">⧉ Copy plan</button>` : ''}
+  </div>
+  ${list.length ? list.map((s) => {
+    const st = stats(s);
+    const over = st.remaining < 0;
+    const done = st.status === 'completed';
+    return `<button class="card sprint-card ${st.status} ${s.id === cur?.id ? 'viewing' : ''}" data-act="sprint-menu" data-id="${s.id}">
+      <div class="row"><span class="row-l"><b>${esc(s.name)}</b>${done ? starsHtml(starCount(st)) : ''}</span>
+        ${done ? `<span class="stage-tag ${over ? 'lost' : 'won'}">${over ? 'Busted' : 'Cleared'}</span>` : `<span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>`}</div>
+      <div class="muted small">${sprintDates(s, { day: 'numeric', month: 'short', year: 'numeric' })}${s.end ? ` · ${st.totalDays} days` : ''} · ${st.items.length} items${st.unplannedTotal ? ` · <span class="unp-txt">🎲 ${money(st.unplannedTotal)} unplanned</span>` : ''}</div>
+      <div class="meter sm"><span class="${over ? 'over' : ''}" style="--w:${Math.min(100, st.spentPct)}%"></span></div>
+      <div class="row small"><span>Spent <b>${money(st.spent)}</b> of ${money(s.budget)}</span>
+      <span class="${over ? 'neg' : 'pos'}">${over ? 'Over' : done ? 'Saved' : 'Left'} <b>${money(Math.abs(st.remaining))}</b></span></div>
+    </button>`;
+  }).join('') : '<section class="card center pad"><p class="muted">No sprints yet.</p></section>'}`;
+}
+
+function renderItems() {
+  const active = state.categories.filter((c) => !c.archived);
+  const archived = state.categories.filter((c) => c.archived);
+  const lifetime = (id) => sum(state.expenses.filter((e) => e.categoryId === id), (e) => e.amount);
+  const row = (c, k = 0) => `<button class="cat-row" data-act="edit-cat" data-id="${c.id}" style="--accent:${c.color};--k:${Math.min(k, 12)}">
+    <span class="cat-ico">${esc(c.emoji)}</span>
+    <span class="cat-main"><b>${esc(c.name)}</b><small>Default ${money(c.defaultAmount || 0)} · Lifetime ${money(lifetime(c.id))}</small></span>
+    <span class="chev" aria-hidden="true">›</span></button>`;
+  return `
+  ${pageH('🎒', 'Items', 'Your global list. Every sprint picks from here; default amounts pre-fill new plans.')}
+  <div class="actions-row">
+    <button class="btn primary" data-act="new-cat">＋ Add item</button>
+    <button class="btn ghost" data-act="emoji-library">Emoji library</button>
+  </div>
+  <section class="card list">${active.length ? active.map(row).join('') : '<p class="muted center pad">No items yet.</p>'}</section>
+  <p class="hint">Default plan total: <b>${money(sum(active, (c) => c.defaultAmount || 0))}</b></p>
+  ${archived.length ? `${sectionH('📦', 'Archived')}<section class="card list dim">${archived.map(row).join('')}</section>` : ''}`;
+}
+
+/* ------------------------------ sheets & toasts ------------------------------ */
+const sheetStack = [];
+let ignorePops = 0;
+addEventListener('popstate', () => {
+  if (ignorePops > 0) { ignorePops--; return; }
+  const top = sheetStack.pop();
+  if (top) top(true);
+});
+
+function openSheet({ title, body, onMount, onClose, cls = '' }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-wrap';
+  wrap.innerHTML = `<div class="backdrop"></div>
+    <div class="sheet ${cls}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="grabber"></div>
+      <div class="sheet-head"><h3>${esc(title)}</h3><button class="icon-btn close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+      <div class="sheet-body">${body}</div>
+    </div>`;
+  [...$('.sheet-body', wrap).children].forEach((c, i) => c.style.setProperty('--si', Math.min(i, 10)));
+  $('#sheet-root').appendChild(wrap);
+  document.body.classList.add('no-scroll');
+  requestAnimationFrame(() => wrap.classList.add('open'));
+  let closed = false;
+  const close = (fromPop = false) => {
+    if (closed) return;
+    closed = true;
+    wrap.classList.add('closing');
+    wrap.classList.remove('open');
+    setTimeout(() => { wrap.remove(); if (!sheetStack.length) document.body.classList.remove('no-scroll'); }, 320);
+    if (fromPop !== true) {
+      const i = sheetStack.indexOf(close);
+      if (i > -1) { sheetStack.splice(i, 1); ignorePops++; history.back(); }
+    }
+    onClose?.();
+  };
+  history.pushState({ sheet: true }, '');
+  sheetStack.push(close);
+  $('.backdrop', wrap).onclick = () => close();
+  $('.close', wrap).onclick = () => close();
+
+  // Swipe down to dismiss: follows the finger, rubber-bands upward, and flings closed on a fast flick.
+  const sheet = $('.sheet', wrap), backdrop = $('.backdrop', wrap);
+  let startY = null, dy = 0, lastY = 0, lastT = 0, vel = 0;
+  sheet.addEventListener('touchstart', (e) => {
+    if ($('.sheet-body', wrap).scrollTop > 0 || e.target.closest('input,select,textarea,.chips-scroll')) return;
+    startY = lastY = e.touches[0].clientY; lastT = performance.now(); dy = 0; vel = 0;
+  }, { passive: true });
+  sheet.addEventListener('touchmove', (e) => {
+    if (startY == null) return;
+    const y = e.touches[0].clientY, now = performance.now();
+    vel = (y - lastY) / Math.max(1, now - lastT); lastY = y; lastT = now;
+    const raw = y - startY;
+    dy = raw > 0 ? raw : -Math.sqrt(-raw) * 2;
+    if (Math.abs(raw) > 4) { sheet.classList.add('dragging'); sheet.style.transition = 'none'; }
+    sheet.style.transform = `translateY(${dy}px)`;
+    backdrop.style.opacity = String(Math.max(0.2, 1 - Math.max(0, dy) / 500));
+  }, { passive: true });
+  sheet.addEventListener('touchend', () => {
+    if (startY == null) return;
+    sheet.classList.remove('dragging');
+    sheet.style.transition = ''; sheet.style.transform = ''; backdrop.style.opacity = '';
+    if (dy > 110 || (dy > 30 && vel > 0.55)) { haptic(6); close(); }
+    startY = null;
+  });
+
+  onMount?.(sheet, close);
+  return close;
+}
+
+function confirmSheet({ title, message, ok = 'Confirm', danger = false }) {
+  return new Promise((resolve) => {
+    let answer = false;
+    openSheet({
+      title, cls: 'compact',
+      body: `<p class="muted">${message}</p>
+        <div class="sheet-actions"><button class="btn ghost grow" data-a="no">Cancel</button><button class="btn ${danger ? 'danger' : 'primary'} grow" data-a="yes">${esc(ok)}</button></div>`,
+      onMount: (el, close) => {
+        $$('[data-a]', el).forEach((b) => (b.onclick = () => { answer = b.dataset.a === 'yes'; close(); }));
+      },
+      // Dismissing via backdrop, swipe or back button counts as "no".
+      onClose: () => resolve(answer),
+    });
+  });
+}
+
+const TOAST_ICONS = { success: '✅', warn: '⚠️', danger: '🚨', gold: '✨', unp: '🎲', info: '💬' };
+function toast(html, { type = 'info', action, onAction, duration = 2800 } = {}) {
+  // A leading emoji becomes the toast's icon tile; otherwise the type's default icon is used.
+  const leading = LEAD_EMOJI.exec(html)?.[0];
+  const ico = leading || TOAST_ICONS[type] || TOAST_ICONS.info;
+  const msg = leading ? html.slice(leading.length).trimStart() : html;
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.setAttribute('role', type === 'danger' || type === 'warn' ? 'alert' : 'status');
+  el.innerHTML = `<span class="toast-ico" aria-hidden="true">${ico}</span><span class="toast-msg">${msg}</span>${action ? `<button>${esc(action)}</button>` : ''}${duration ? `<i class="toast-timer" style="--dur:${duration}ms"></i>` : ''}`;
+  $('#toast-root').appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  let gone = false, timer = null;
+  const remove = () => {
+    if (gone) return;
+    gone = true; clearTimeout(timer);
+    el.style.transform = ''; el.classList.remove('show', 'dragging');
+    setTimeout(() => el.remove(), 380);
+  };
+  if (action) $('button', el).onclick = (e) => { e.stopPropagation(); onAction?.(); if (duration) remove(); };
+  if (duration) timer = setTimeout(remove, duration);
+  // Flick up (or tap) to dismiss.
+  let sy = null, dy = 0;
+  el.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; sy = e.clientY; dy = 0; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove', (e) => {
+    if (sy == null) return;
+    dy = Math.min(0, e.clientY - sy);
+    if (dy < -3) { el.classList.add('dragging'); el.style.transform = `translateY(${dy}px)`; el.style.opacity = String(1 + dy / 120); }
+  });
+  const end = () => {
+    if (sy == null) return;
+    sy = null; el.classList.remove('dragging'); el.style.opacity = '';
+    if (dy < -30 || (Math.abs(dy) < 4 && !action)) remove(); else el.style.transform = '';
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  return remove;
+}
+
+/* --------------------------------- expenses ---------------------------------- */
+function expenseSheet({ id = null, catId = null, unplanned = false, title = '' } = {}) {
+  const ex = id ? state.expenses.find((e) => e.id === id) : null;
+  const sprint = ex ? sprintById(ex.sprintId) : viewSprint();
+  if (!sprint) { toast('Create a sprint first ✨'); return sprintSheet(); }
+  const st = stats(sprint);
+  const planned = st.items.map((i) => i.cat);
+  let cats = [...planned, ...state.categories.filter((c) => !c.archived && !planned.includes(c))];
+  if (ex && !ex.unplanned && !cats.find((c) => c.id === ex.categoryId)) cats.push(catById(ex.categoryId));
+  let sel = (ex && !ex.unplanned ? ex.categoryId : null) || catId || cats[0]?.id || null;
+  let mode = ex ? (ex.unplanned ? 'unplanned' : 'planned') : unplanned ? 'unplanned' : 'planned';
+  const t = today();
+  const date = ex?.date || (t < sprint.start ? sprint.start : sprint.end && t > sprint.end ? sprint.end : t);
+  // Past free-title unplanned entries, most frequent first, for one-tap reuse.
+  const suggestions = unplannedHistory().filter((r) => !r.isItem).slice(0, 10);
+
+  const chips = () => cats.map((c) => `<button type="button" class="pick ${c.id === sel ? 'on' : ''}" data-id="${c.id}" style="--accent:${c.color}">${esc(c.emoji)} ${esc(c.name)}${st.alloc[c.id] ? '' : ' <i class="tag-unp">not planned</i>'}</button>`).join('')
+    + '<button type="button" class="pick add" data-new="1">＋ New item</button>';
+
+  openSheet({
+    title: ex ? 'Edit expense' : `Spend · ${sprint.name}`,
+    body: `
+      <div class="amount-field"><span class="cur">${esc(curSymbol)}</span>
+        <input id="f-amt" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0" value="${ex ? ex.amount : ''}" aria-label="Amount"></div>
+      <div class="hint-line" id="f-hint">&nbsp;</div>
+      <div class="segmented" id="f-mode" role="tablist">
+        <button type="button" data-mode="planned" class="${mode === 'planned' ? 'on' : ''}">📋 Planned item</button>
+        <button type="button" data-mode="unplanned" class="${mode === 'unplanned' ? 'on' : ''}">🎲 Unplanned</button>
+        <span class="seg-glow"></span>
+      </div>
+      <div id="f-planned" ${mode === 'planned' ? '' : 'hidden'}>
+        <div class="chips-scroll wrap" id="f-cats">${chips()}</div>
+      </div>
+      <div id="f-unplanned" ${mode === 'unplanned' ? '' : 'hidden'}>
+        <label class="field"><span>What was it?</span><input id="f-title" maxlength="40" placeholder="e.g. Birthday gift, Doctor visit" value="${esc(ex?.unplanned ? ex.title : title)}" autocomplete="off"></label>
+        ${suggestions.length ? `<div class="chips-scroll wrap sugg" id="f-sugg">${suggestions.map((r) => `<button type="button" class="pick" data-t="${esc(r.title)}">${r.nSprints > 1 ? '↻ ' : ''}${esc(r.title)}</button>`).join('')}</div>` : ''}
+      </div>
+      <div class="two">
+        <label class="field"><span>Note</span><input id="f-note" maxlength="60" placeholder="Optional" value="${esc(ex?.note || '')}"></label>
+        <label class="field"><span>Date</span><input id="f-date" type="date" value="${date}" min="${sprint.start}"${sprint.end ? ` max="${sprint.end}"` : ''}></label>
+      </div>
+      <div class="sheet-actions">
+        ${ex ? '<button class="btn danger-ghost" id="f-del">Delete</button>' : ''}
+        <button class="btn primary grow" id="f-save">${ex ? 'Save changes' : 'Log expense'}</button>
+      </div>`,
+    onMount: (el, close) => {
+      const amt = $('#f-amt', el), hint = $('#f-hint', el), catsEl = $('#f-cats', el), titleIn = $('#f-title', el);
+      if (!ex) setTimeout(() => (mode === 'unplanned' && !titleIn.value ? titleIn : amt).focus(), 350);
+      const prevAmount = ex ? ex.amount : 0;
+      const update = () => {
+        const v = num(amt.value);
+        if (mode === 'unplanned' || !st.alloc[sel]) {
+          const left = round2(st.remaining + prevAmount - v);
+          const name = mode === 'unplanned' ? 'Unplanned' : `${esc(catById(sel).name)} isn't in this sprint's plan — tracked as unplanned`;
+          hint.innerHTML = left >= 0 ? `🎲 ${name} · ${money(left)} left in sprint after this` : `🎲 ${name} · sprint will be over by ${money(-left)}`;
+          hint.className = `hint-line ${left < 0 ? 'danger' : 'unp'}`;
+          return;
+        }
+        const item = st.items.find((i) => i.id === sel);
+        const already = item.spent - (ex && !ex.unplanned && ex.categoryId === sel ? ex.amount : 0);
+        const left = round2(item.limit - already - v);
+        const c = catById(sel);
+        hint.innerHTML = left >= 0 ? `${money(left)} left in ${esc(c.name)} after this` : `⚠️ ${esc(c.name)} will be over by ${money(-left)}`;
+        hint.className = `hint-line ${left < 0 ? 'danger' : left < item.limit * 0.2 ? 'warn' : 'ok'}`;
+      };
+      $('#f-mode', el).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-mode]');
+        if (!b || b.dataset.mode === mode) return;
+        mode = b.dataset.mode; haptic(5);
+        $$('#f-mode [data-mode]', el).forEach((x) => x.classList.toggle('on', x === b));
+        $('#f-planned', el).hidden = mode !== 'planned';
+        $('#f-unplanned', el).hidden = mode !== 'unplanned';
+        if (mode === 'unplanned') titleIn.focus();
+        update();
+      });
+      $('#f-sugg', el)?.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-t]'); if (!b) return;
+        titleIn.value = b.dataset.t; haptic(5);
+        $$('#f-sugg .pick', el).forEach((p) => p.classList.toggle('on', p === b));
+        amt.focus();
+      });
+      catsEl.addEventListener('click', (e) => {
+        const b = e.target.closest('.pick');
+        if (!b) return;
+        haptic(5);
+        if (b.dataset.new) {
+          categorySheet(null, (c) => { cats.push(c); sel = c.id; catsEl.innerHTML = chips(); update(); });
+          return;
+        }
+        sel = b.dataset.id;
+        $$('.pick', catsEl).forEach((p) => p.classList.toggle('on', p === b));
+        update();
+      });
+      amt.addEventListener('input', () => { update(); replay(amt.parentElement, 'bump', 260); });
+      amt.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#f-save', el).click(); });
+      update();
+
+      $('#f-save', el).onclick = async () => {
+        const amount = num(amt.value);
+        if (!amount) { amt.focus(); el.classList.add('shake'); setTimeout(() => el.classList.remove('shake'), 500); return toast('Enter an amount', { type: 'warn' }); }
+        const t = titleIn.value.trim();
+        if (mode === 'unplanned' && !t) { titleIn.focus(); return toast('Give the unplanned expense a title', { type: 'warn' }); }
+        if (mode === 'planned' && !sel) return toast('Pick an item', { type: 'warn' });
+        const d = $('#f-date', el).value || date;
+        if (d < sprint.start || (sprint.end && d > sprint.end)) {
+          return toast(sprint.end ? `Date must be within ${sprintDates(sprint)}` : `Date must be on or after ${fmtD(sprint.start)}`, { type: 'warn' });
+        }
+        const base = ex ? { id: ex.id, sprintId: ex.sprintId, createdAt: ex.createdAt } : { id: uid(), sprintId: sprint.id, createdAt: Date.now() };
+        const rec = mode === 'unplanned'
+          ? { ...base, amount, unplanned: true, title: t, categoryId: null, note: $('#f-note', el).value.trim(), date: d }
+          : { ...base, amount, categoryId: sel, note: $('#f-note', el).value.trim(), date: d };
+        await DB.put('expenses', rec);
+        if (ex) state.expenses[state.expenses.indexOf(ex)] = rec; else state.expenses.push(rec);
+        dirty();
+        close();
+        state.viewId = sprint.id;
+        if (state.tab !== 'home') state.tab = 'home';
+        render({ animate: false });
+        feedback(sprint, rec, !ex);
+      };
+      $('#f-del', el)?.addEventListener('click', async () => {
+        if (!(await confirmSheet({ title: 'Delete expense?', message: `${money(ex.amount)} · ${esc(expMeta(ex).name)}`, ok: 'Delete', danger: true }))) return;
+        await DB.del('expenses', ex.id);
+        state.expenses = state.expenses.filter((e) => e.id !== ex.id);
+        dirty(); close(); render({ animate: false }); sfx('remove');
+        toast('Expense deleted', { action: 'Undo', onAction: async () => {
+          if (sprint.endedManually && ex.date > sprint.end) return toast('This expense is dated after the sprint ended', { type: 'warn' });
+          await DB.put('expenses', ex); state.expenses.push(ex); dirty(); render({ animate: false });
+        } });
+      });
+    },
+  });
+}
+
+function feedback(sprint, rec, isNew) {
+  const st = stats(sprint);
+  const isUnp = rec.unplanned || !st.alloc[rec.categoryId];
+  const item = isUnp ? null : st.items.find((i) => i.id === rec.categoryId);
+  const found = isUnp ? $('.unp-card') : $(`.item-card[data-cat="${rec.categoryId}"]`);
+  const r = found?.getBoundingClientRect();
+  // Only anchor effects to the card when it's actually on screen (not hidden under the tab bar).
+  const card = r && r.bottom > 60 && r.top < innerHeight - 100 ? found : null;
+  if (found) replay(found, 'pop', 700);
+  const label = `−${money(rec.amount)}`;
+  if (isNew) {
+    // Logging always earns XP — orbs fly from the + button into the level badge.
+    flyTo($('.fab'), $('#lvl-pill'), {
+      n: 7,
+      onArrive: () => { sfx('xp'); floatText($('#lvl-pill'), '+2 XP', { cls: 'xp', dy: 26 }); },
+      onEach: () => replay($('#lvl-pill'), 'bump', 450),
+    });
+  }
+  if (st.remaining < 0) {
+    haptic([40, 60, 40]); sfx('alarm'); flash('danger');
+    replay(view, 'shake', 550);
+    if (card) floatText(card, label, { cls: 'dmg' });
+    toast(`🚨 Sprint budget exceeded by <b>${money(-st.remaining)}</b>`, { type: 'danger', duration: 4500 });
+  } else if (isUnp) {
+    haptic(12); sfx('dice');
+    if (card) { floatText(card, label, { cls: 'unp' }); replay($('.unp-big-ico', card), 'roll', 800); }
+    const beyond = round2(st.unplannedTotal - st.buffer);
+    const extra = beyond > 0 && st.buffer > 0 ? ` · ${money(beyond)} past your buffer` : '';
+    toast(`🎲 Unplanned ${money(rec.amount)} logged · <b>${money(st.remaining)}</b> left in sprint${extra}`, { type: 'unp', duration: 3500 });
+  } else if (item.state === 'over') {
+    haptic([30, 50, 30]); sfx('alarm'); flash('danger');
+    if (card) { floatText(card, label, { cls: 'dmg' }); replay(card, 'shake', 600); }
+    toast(`⚠️ ${esc(item.cat.name)} is over limit by <b>${money(-item.left)}</b>`, { type: 'warn', duration: 4000 });
+  } else if (item.state === 'near') {
+    haptic(15); sfx('warn');
+    if (card) floatText(card, label, { cls: 'dmg' });
+    toast(`👀 Only <b>${money(item.left)}</b> left in ${esc(item.cat.name)}`, { type: 'warn' });
+  } else if (isNew) {
+    haptic(10); sfx('coin');
+    if (card) floatText(card, label, { cls: 'dmg' });
+    toast(`✅ Logged · <b>${money(item.left)}</b> left in ${esc(item.cat.name)}`, { type: 'success' });
+  } else { sfx('coin'); toast('Saved ✓', { type: 'success' }); }
+}
+
+function txSheet(title, expenses) {
+  openSheet({
+    title,
+    body: `<div class="tx-card">${txList(expenses)}</div>`,
+    onMount: (el, close) => el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act="edit-expense"]');
+      if (b) { e.stopPropagation(); close(); setTimeout(() => expenseSheet({ id: b.dataset.id }), 50); }
+    }),
+  });
+}
+
+function allTxSheet(sprintId) {
+  const s = sprintById(sprintId);
+  txSheet(`${s.name} · all expenses`, stats(s).expenses);
+}
+
+function unplannedGroupSheet(key) {
+  const s = viewSprint();
+  const list = stats(s).unplanned.filter((e) => unpKey(e) === key);
+  if (!list.length) return;
+  const h = unplannedHistory().find((r) => r.key === key);
+  const name = expMeta(list[0]).name;
+  openSheet({
+    title: `🎲 ${name}`,
+    body: `${h ? `<div class="card info-card"><p class="small">Seen in <b>${h.nSprints}</b> sprint${h.nSprints === 1 ? '' : 's'} · ${h.count}× · total ${money(h.total)} · avg ${money(Math.round(h.avg))}/sprint</p>
+        ${h.nSprints > 1 ? '<p class="small muted">This keeps coming back — consider planning it as an item.</p>' : ''}</div>` : ''}
+      <div class="tx-card">${txList(list)}</div>
+      <div class="sheet-actions">
+        <button class="btn ghost grow" data-g="plan">📌 Plan it</button>
+        <button class="btn primary grow" data-g="add">＋ Log again</button>
+      </div>`,
+    onMount: (el, close) => {
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-act="edit-expense"]');
+        if (b) { e.stopPropagation(); close(); setTimeout(() => expenseSheet({ id: b.dataset.id }), 50); }
+      });
+      $('[data-g="add"]', el).onclick = () => { close(); setTimeout(() => (list[0].unplanned ? expenseSheet({ unplanned: true, title: name }) : expenseSheet({ catId: list[0].categoryId })), 60); };
+      $('[data-g="plan"]', el).onclick = () => { close(); setTimeout(() => planUnplanned(key), 60); };
+    },
+  });
+}
+
+// Turn a recurring unplanned title into a planned item: create the global item if needed, then open the plan editor.
+function planUnplanned(key) {
+  const h = unplannedHistory().find((r) => r.key === key);
+  if (!h) return;
+  const existing = state.categories.find((c) => c.name.trim().toLowerCase() === key);
+  const s = viewSprint();
+  const amount = Math.ceil(h.avg);
+  if (existing) {
+    if (existing.archived) { existing.archived = false; DB.put('categories', existing); dirty(); }
+    toast(`Pre-filled ${esc(existing.emoji)} ${esc(existing.name)} with its average ${money(amount)} — adjust and save`);
+    return sprintSheet(s, { prefill: { [existing.id]: amount } });
+  }
+  categorySheet(null, (c) => setTimeout(() => sprintSheet(s, { prefill: { [c.id]: c.defaultAmount || amount } }), 120), { name: h.title, defaultAmount: amount });
+}
+
+/* ---------------------------------- sprints ---------------------------------- */
+function latestSprint() { return sprintsAsc().pop() || null; }
+
+function sprintSheet(sprint = null, { template = null, prefill = {} } = {}) {
+  const editing = !!sprint;
+  const latest = latestSprint();
+  let start, end, budget, alloc = {};
+  if (editing) {
+    ({ start, end, budget } = sprint);
+    (sprint.allocations || []).forEach((a) => { alloc[a.categoryId] = a.amount; });
+  } else {
+    start = latest?.end ? addDays(latest.end, 1) : today();
+    end = addDays(addMonths(start, 1), -1);
+    const src = template || latest;
+    if (src) { budget = src.budget; (src.allocations || []).forEach((a) => { alloc[a.categoryId] = a.amount; }); }
+    else {
+      state.categories.filter((c) => !c.archived && c.defaultAmount > 0).forEach((c) => { alloc[c.id] = c.defaultAmount; });
+      budget = sum(Object.values(alloc)) || '';
+    }
+  }
+  Object.entries(prefill).forEach(([id, amount]) => { if (!alloc[id]) alloc[id] = amount; });
+  const rowsCats = [...state.categories.filter((c) => !c.archived), ...Object.keys(alloc).map(catById).filter((c) => c.archived)];
+  const others = sprintsDesc().filter((s) => s.id !== sprint?.id);
+
+  openSheet({
+    title: editing ? 'Edit sprint' : template ? 'Duplicate sprint' : 'New sprint',
+    body: `
+      <label class="field"><span>Sprint name</span><input id="s-name" maxlength="30" value="${esc(editing ? sprint.name : monthName(start))}"></label>
+      <div class="two">
+        <label class="field"><span>Starts</span><input type="date" id="s-start" value="${start}"></label>
+        <label class="field" id="s-end-field"><span>${sprint?.endedManually ? 'Ended' : 'Ends (optional)'}</span><input type="date" id="s-end" value="${end || ''}" ${sprint?.endedManually ? 'disabled' : ''}></label>
+      </div>
+      ${sprint?.endedManually ? '' : `<label class="check"><input type="checkbox" id="s-open" ${editing && !end ? 'checked' : ''}><span>End manually (no end date)</span></label>`}
+      <div class="chips-row" id="s-len">
+        ${sprint?.endedManually ? '' : `<button type="button" class="mini" data-len="1m">1 month</button><button type="button" class="mini" data-len="28">4 weeks</button>
+        <button type="button" class="mini" data-len="14">2 weeks</button><button type="button" class="mini" data-len="7">1 week</button>`}
+        <span class="muted small" id="s-days"></span>
+      </div>
+      <span class="lbl">Total budget</span>
+      <div class="amount-field sm"><span class="cur">${esc(curSymbol)}</span><input id="s-budget" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" value="${budget}"></div>
+      <div class="plan-h"><b>Split into items</b>
+        <div class="plan-tools">
+          <button type="button" class="mini" data-tool="defaults">Defaults</button>
+          <button type="button" class="mini" data-tool="even">Split evenly</button>
+          ${others.length ? `<select id="s-copy" class="mini"><option value="">Copy from…</option>${others.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>` : ''}
+        </div>
+      </div>
+      <div class="alloc-sum" id="s-sum"></div>
+      <div class="alloc-list">${rowsCats.length ? rowsCats.map((c) => `
+        <label class="alloc-row" style="--accent:${c.color}">
+          <span class="cat-ico sm">${esc(c.emoji)}</span>
+          <span class="grow"><b>${esc(c.name)}</b><small data-pct="${c.id}"></small></span>
+          <span class="amount-field xs"><span class="cur">${esc(curSymbol)}</span><input type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" data-cat="${c.id}" value="${alloc[c.id] || ''}"></span>
+        </label>`).join('') : '<p class="muted">No items yet — add some in the Items tab.</p>'}
+      </div>
+      <button type="button" class="btn ghost block" id="s-newcat">＋ New item</button>
+      <label class="check"><input type="checkbox" id="s-savedef"><span>Save these amounts as item defaults</span></label>
+      <div class="sheet-actions"><button class="btn primary grow" id="s-save">${editing ? 'Save sprint' : 'Start sprint 🚀'}</button></div>`,
+    onMount: (el, close) => {
+      const inputs = () => $$('input[data-cat]', el);
+      const bIn = $('#s-budget', el), sIn = $('#s-start', el), eIn = $('#s-end', el), openIn = $('#s-open', el);
+      const presets = $$('[data-len]', el);
+      const update = () => {
+        const b = num(bIn.value);
+        const total = round2(sum(inputs(), (i) => num(i.value)));
+        inputs().forEach((i) => { $(`[data-pct="${i.dataset.cat}"]`, el).textContent = b && num(i.value) ? `${Math.round((num(i.value) / b) * 100)}% of budget` : ''; });
+        const diff = round2(b - total);
+        const pct = b ? Math.min(100, (total / b) * 100) : 0;
+        $('#s-sum', el).innerHTML = `<div class="row small"><span>Planned <b>${money(total)}</b> of ${money(b)}</span>
+          <span class="${diff < 0 ? 'neg' : diff === 0 ? 'pos' : 'muted'}">${diff < 0 ? `Over by ${money(-diff)}` : diff === 0 && b ? 'Perfectly split ✨' : `${money(diff)} unplanned buffer`}</span></div>
+          <div class="meter sm"><span class="${diff < 0 ? 'over' : ''}" style="--w:${pct}%"></span></div>`;
+        const open = !!openIn?.checked;
+        $('#s-end-field', el).hidden = open;
+        presets.forEach((b) => { b.hidden = open; });
+        $('#s-days', el).textContent = open || !eIn.value ? 'End this sprint from Home whenever you’re ready.'
+          : sIn.value ? (eIn.value >= sIn.value ? `${diffDays(sIn.value, eIn.value) + 1} days` : 'End is before start') : '';
+      };
+      el.addEventListener('input', update);
+      sIn.addEventListener('change', () => { if (!editing && sIn.value) $('#s-name', el).value = monthName(sIn.value); });
+      $('#s-len', el).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-len]');
+        if (!b || !sIn.value) return;
+        eIn.value = b.dataset.len === '1m' ? addDays(addMonths(sIn.value, 1), -1) : addDays(sIn.value, Number(b.dataset.len) - 1);
+        update();
+      });
+      $$('[data-tool]', el).forEach((t) => (t.onclick = () => {
+        if (t.dataset.tool === 'defaults') {
+          inputs().forEach((i) => { const c = catById(i.dataset.cat); i.value = c.defaultAmount || ''; });
+          if (!num(bIn.value)) bIn.value = sum(inputs(), (i) => num(i.value)) || '';
+        } else {
+          const b = num(bIn.value);
+          if (!b) { bIn.focus(); return toast('Set a total budget first', { type: 'warn' }); }
+          let targets = inputs().filter((i) => num(i.value) > 0);
+          if (!targets.length) targets = inputs();
+          const each = Math.floor((b / targets.length) * 100) / 100;
+          inputs().forEach((i) => { if (!targets.includes(i)) i.value = ''; });
+          targets.forEach((i, k) => { i.value = k === 0 ? round2(b - each * (targets.length - 1)) : each; });
+        }
+        haptic(5); update();
+      }));
+      $('#s-copy', el)?.addEventListener('change', (e) => {
+        const src = sprintById(e.target.value);
+        if (!src) return;
+        bIn.value = src.budget;
+        const m = {}; (src.allocations || []).forEach((a) => { m[a.categoryId] = a.amount; });
+        inputs().forEach((i) => { i.value = m[i.dataset.cat] || ''; });
+        toast(`Copied plan from ${esc(src.name)}`);
+        update();
+      });
+      $('#s-newcat', el).onclick = () => categorySheet(null, (c) => {
+        const row = document.createElement('label');
+        row.className = 'alloc-row'; row.style.setProperty('--accent', c.color);
+        row.innerHTML = `<span class="cat-ico sm">${esc(c.emoji)}</span><span class="grow"><b>${esc(c.name)}</b><small data-pct="${c.id}"></small></span>
+          <span class="amount-field xs"><span class="cur">${esc(curSymbol)}</span><input type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" data-cat="${c.id}" value="${c.defaultAmount || ''}"></span>`;
+        $('.alloc-list', el).appendChild(row);
+        update();
+      });
+      update();
+
+      $('#s-save', el).onclick = async () => {
+        const name = $('#s-name', el).value.trim(), s0 = sIn.value, e0 = openIn?.checked ? null : eIn.value || null, b = num(bIn.value);
+        if (!name) return toast('Give your sprint a name', { type: 'warn' });
+        if (!s0) return toast('Choose a start date', { type: 'warn' });
+        if (e0 && e0 < s0) return toast('End date must be on or after the start date', { type: 'warn' });
+        if (!b) return toast('Set a budget above zero', { type: 'warn' });
+        const clash = state.sprints.find((o) => o.id !== sprint?.id && !(e0 && e0 < o.start) && !(o.end && s0 > o.end));
+        if (clash) return toast(`Dates overlap with “${esc(clash.name)}” (${sprintDates(clash)}).${!clash.end ? ' End it or set an end date first.' : ''}`, { type: 'danger', duration: 4500 });
+        const allocations = inputs().map((i) => ({ categoryId: i.dataset.cat, amount: num(i.value) })).filter((a) => a.amount > 0);
+        const rec = { ...(sprint || { id: uid(), createdAt: Date.now() }), name, start: s0, end: e0, budget: b, allocations };
+        if (editing) {
+          const outside = state.expenses.filter((x) => x.sprintId === sprint.id && (x.date < s0 || (e0 && x.date > e0)));
+          if (outside.length) {
+            outside.forEach((x) => { x.date = x.date < s0 ? s0 : e0; });
+            await DB.putMany('expenses', outside);
+          }
+        }
+        await DB.put('sprints', rec);
+        if (editing) Object.assign(sprint, rec); else state.sprints.push(rec);
+        if ($('#s-savedef', el).checked) await saveDefaults(allocations);
+        dirty(); close();
+        state.viewId = rec.id; state.tab = 'home';
+        render();
+        if (!editing) { sfx('start'); confetti({ count: 140, cannons: true }); toast(`🚀 ${esc(name)} is set — let's save!`, { type: 'success' }); }
+        else toast('Sprint updated', { type: 'success' });
+        if (round2(sum(allocations, (a) => a.amount)) > b) toast('Heads-up: your item plan is larger than the budget', { type: 'warn', duration: 4000 });
+      };
+    },
+  });
+}
+
+async function saveDefaults(allocations) {
+  const m = {}; allocations.forEach((a) => { m[a.categoryId] = a.amount; });
+  state.categories.forEach((c) => { if (!c.archived) c.defaultAmount = m[c.id] || 0; });
+  await DB.putMany('categories', state.categories);
+}
+
+function sprintMenu(id) {
+  const s = sprintById(id), st = stats(s);
+  const ex = st.expenses.length;
+  openSheet({
+    title: s.name,
+    body: `
+      <div class="menu-sum">
+        <span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>
+        <span class="muted small">${sprintDates(s)} · ${money(st.spent)} of ${money(s.budget)}</span>
+      </div>
+      <div class="menu">
+        <button data-m="view"><span>🏠</span>Open on Home</button>
+        ${canEndSprint(s) ? '<button data-m="end"><span>🏁</span>End sprint</button>' : ''}
+        <button data-m="edit"><span>✏️</span>Edit dates, budget &amp; items</button>
+        <button data-m="dup"><span>⧉</span>Use this plan for a new sprint</button>
+        <button data-m="apply"><span>⇄</span>Apply this plan to another sprint</button>
+        <button data-m="defaults"><span>📌</span>Save this plan as item defaults</button>
+        <button data-m="del" class="danger"><span>🗑️</span>Delete sprint${ex ? ` (+${ex} expenses)` : ''}</button>
+      </div>`,
+    onMount: (el, close) => $$('[data-m]', el).forEach((b) => (b.onclick = async () => {
+      const m = b.dataset.m;
+      close();
+      await new Promise((r) => setTimeout(r, 60));
+      if (m === 'view') { state.viewId = id; state.tab = 'home'; render(); }
+      if (m === 'end') await endSprint(id);
+      if (m === 'edit') sprintSheet(s);
+      if (m === 'dup') sprintSheet(null, { template: s });
+      if (m === 'apply') applyPlanSheet(s);
+      if (m === 'defaults') { await saveDefaults(s.allocations || []); dirty(); render({ animate: false }); toast('Item defaults updated 📌', { type: 'success' }); }
+      if (m === 'del') {
+        if (!(await confirmSheet({ title: 'Delete sprint?', message: `“${esc(s.name)}” and its ${ex} expense(s) will be permanently removed.`, ok: 'Delete', danger: true }))) return;
+        await DB.deleteSprint(id);
+        state.sprints = state.sprints.filter((x) => x.id !== id);
+        state.expenses = state.expenses.filter((x) => x.sprintId !== id);
+        if (state.viewId === id) state.viewId = null;
+        dirty(); render(); toast('Sprint deleted');
+      }
+    })),
+  });
+}
+
+async function endSprint(id) {
+  const s = sprintById(id);
+  if (!s || !canEndSprint(s)) return toast('Only a live sprint with no end date can be ended manually', { type: 'warn' });
+  const confirmed = await confirmSheet({
+    title: 'End sprint today?',
+    message: `Finish “${esc(s.name)}” and see your results. Your expenses will stay in this sprint.`,
+    ok: 'End sprint',
+  });
+  if (!confirmed) return;
+  const end = today();
+  if (state.expenses.some((e) => e.sprintId === id && e.date > end)) {
+    return toast('Move or remove expenses dated after today before ending this sprint', { type: 'warn', duration: 4500 });
+  }
+  const rec = { ...s, end, endedManually: true };
+  try {
+    await DB.put('sprints', rec);
+  } catch (err) {
+    return toast(`Could not end sprint: ${esc(err.message || err)}`, { type: 'danger' });
+  }
+  Object.assign(s, rec);
+  state.viewId = id; state.tab = 'home';
+  dirty(); render();
+  scrollTo(0, 0);
+  try {
+    await checkCompletedSprints(id);
+  } catch (err) {
+    toast(`Sprint ended, but the celebration couldn't load: ${esc(err.message || err)}`, { type: 'warn' });
+  }
+}
+
+function applyPlanSheet(src) {
+  const targets = sprintsDesc().filter((s) => s.id !== src.id);
+  if (!targets.length) return toast('No other sprints yet — use “New sprint” instead', { type: 'warn' });
+  openSheet({
+    title: 'Apply plan to…',
+    body: `<p class="muted small">Copies the budget (${money(src.budget)}) and ${src.allocations?.length || 0} item limits from “${esc(src.name)}”. Expenses are not touched.</p>
+      <div class="menu">${targets.map((t) => `<button data-t="${t.id}"><span class="chip status-${status(t)}">${STATUS_LABEL[status(t)]}</span>${esc(t.name)}</button>`).join('')}</div>`,
+    onMount: (el, close) => $$('[data-t]', el).forEach((b) => (b.onclick = async () => {
+      const t = sprintById(b.dataset.t);
+      close();
+      await new Promise((r) => setTimeout(r, 60));
+      if (!(await confirmSheet({ title: `Overwrite “${t.name}” plan?`, message: 'Its current budget and item limits will be replaced.', ok: 'Apply plan' }))) return;
+      t.budget = src.budget;
+      t.allocations = (src.allocations || []).map((a) => ({ ...a }));
+      await DB.put('sprints', t);
+      dirty(); render(); toast(`Plan applied to ${esc(t.name)} ✨`, { type: 'success' });
+    })),
+  });
+}
+
+function switchSprintSheet() {
+  if (!state.sprints.length) return sprintSheet();
+  const cur = viewSprint();
+  openSheet({
+    title: 'Switch sprint',
+    body: `<div class="menu">${sprintsDesc().map((s) => `<button data-s="${s.id}" class="${s.id === cur?.id ? 'on' : ''}">
+        <span class="chip status-${status(s)}">${STATUS_LABEL[status(s)]}</span><span class="grow">${esc(s.name)}<small class="muted"> ${sprintDates(s)}</small></span></button>`).join('')}
+      </div><button class="btn ghost block" data-s="new">＋ New sprint</button>`,
+    onMount: (el, close) => $$('[data-s]', el).forEach((b) => (b.onclick = () => {
+      close();
+      if (b.dataset.s === 'new') return setTimeout(() => sprintSheet(), 60);
+      state.viewId = b.dataset.s; state.tab = 'home'; render();
+    })),
+  });
+}
+
+/* ------------------------------- global items -------------------------------- */
+function emojiLibrary(onChange) {
+  openSheet({
+    title: 'Emoji library',
+    body: `
+      <form class="emoji-form">
+        <div class="cat-preview" id="emoji-preview" style="--accent:var(--gold)" aria-hidden="true">✨</div>
+        <label class="field"><span>Emoji or Unicode code points</span><input id="emoji-entry" type="text" maxlength="160" placeholder="🦊 or U+1F98A" autocomplete="off" spellcheck="false" aria-describedby="emoji-help"></label>
+        <p class="muted small" id="emoji-help">Use your emoji keyboard (Windows: Win + . · Mac: Control + Command + Space), paste an emoji, or enter hex code points separated by spaces.</p>
+        <button class="btn primary block" type="submit">Save emoji</button>
+      </form>
+      <div>
+        <p class="lbl">Your saved emoji</p>
+        <div class="card list" id="emoji-library-list"></div>
+      </div>`,
+    onMount: (el) => {
+      const input = $('#emoji-entry', el), list = $('#emoji-library-list', el), preview = $('#emoji-preview', el);
+      let busy = false;
+      const draw = () => {
+        list.innerHTML = state.customEmojis.map((emoji, i) => `
+          <div class="emoji-library-row"><span class="cat-ico sm">${esc(emoji)}</span>
+            <span class="grow">${[...emoji].map((c) => `U+${c.codePointAt(0).toString(16).toUpperCase()}`).join(' ')}</span>
+            <button type="button" class="mini" data-remove="${i}" aria-label="Remove ${esc(emoji)}">Remove</button></div>`).join('')
+          || '<p class="muted small center pad">No custom emoji yet. Saved emoji appear in the item picker.</p>';
+      };
+      const save = async (next) => {
+        busy = true;
+        try {
+          await DB.setMeta('customEmojis', next);
+        } catch (err) {
+          toast(`Could not update emoji library: ${esc(err.message || err)}`, { type: 'danger' });
+          return false;
+        } finally {
+          busy = false;
+        }
+        state.customEmojis = next;
+        draw();
+        return true;
+      };
+      input.addEventListener('input', () => { preview.textContent = parseEmoji(input.value) || '✨'; });
+      $('.emoji-form', el).addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        const emoji = parseEmoji(input.value);
+        if (!emoji) { input.focus(); return toast('Enter one emoji or its Unicode code points', { type: 'warn' }); }
+        if ([...EMOJIS, ...state.customEmojis].some((item) => emojiKey(item) === emojiKey(emoji))) {
+          return toast('That emoji is already in the item picker', { type: 'warn' });
+        }
+        if (!(await save([...state.customEmojis, emoji]))) return;
+        input.value = '';
+        preview.textContent = emoji;
+        replay(preview, 'pop', 500); sfx('coin');
+        onChange?.(emoji);
+        toast(`${esc(emoji)} Added to the item picker`, { type: 'success' });
+      });
+      list.addEventListener('click', async (e) => {
+        const remove = e.target.closest('[data-remove]');
+        if (!remove || busy) return;
+        if (!(await save(state.customEmojis.filter((_, i) => i !== Number(remove.dataset.remove))))) return;
+        onChange?.();
+        toast('Removed from the library. Existing items keep their emoji.');
+      });
+      draw();
+    },
+  });
+}
+
+function categorySheet(cat = null, onSaved = null, preset = {}) {
+  const editing = !!cat;
+  let emoji = cat?.emoji || EMOJIS[state.categories.length % EMOJIS.length];
+  let color = cat?.color || PALETTE[state.categories.length % PALETTE.length];
+  const used = editing && (state.expenses.some((e) => e.categoryId === cat.id) || state.sprints.some((s) => (s.allocations || []).some((a) => a.categoryId === cat.id)));
+  openSheet({
+    title: editing ? 'Edit item' : 'New item',
+    body: `
+      <div class="cat-preview" id="c-prev" style="--accent:${color}">${esc(emoji)}</div>
+      <div class="emoji-grid" id="c-emojis"></div>
+      <button type="button" class="btn ghost" id="c-library">Emoji library</button>
+      <div class="two">
+        <label class="field"><span>Name</span><input id="c-name" maxlength="24" placeholder="e.g. Chocolates" value="${esc(cat?.name || preset.name || '')}"></label>
+        <label class="field narrow"><span>Emoji</span><input id="c-emoji" maxlength="160" value="${esc(emoji)}"></label>
+      </div>
+      <label class="field"><span>Default amount per sprint</span><input id="c-def" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" value="${cat?.defaultAmount || preset.defaultAmount || ''}"></label>
+      <span class="lbl">Colour</span>
+      <div class="swatches" id="c-colors">${PALETTE.map((p) => `<button type="button" style="--c:${p}" class="${p === color ? 'on' : ''}" data-c="${p}" aria-label="Colour ${p}"></button>`).join('')}</div>
+      <div class="sheet-actions">
+        ${editing ? (used
+          ? `<button class="btn ghost" id="c-arch">${cat.archived ? 'Unarchive' : 'Archive'}</button>`
+          : '<button class="btn danger-ghost" id="c-del">Delete</button>') : ''}
+        <button class="btn primary grow" id="c-save">${editing ? 'Save item' : 'Add item'}</button>
+      </div>
+      ${editing && used ? '<p class="muted small center">This item has history, so it can be archived instead of deleted.</p>' : ''}`,
+    onMount: (el, close) => {
+      const prev = $('#c-prev', el), eIn = $('#c-emoji', el), grid = $('#c-emojis', el);
+      const markSelected = () => $$('button', grid).forEach((b) => {
+        const on = emojiKey(b.textContent) === emojiKey(emoji);
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
+      const drawEmojis = () => {
+        const palette = [...state.customEmojis, ...EMOJIS];
+        if (cat?.emoji && !palette.some((e) => emojiKey(e) === emojiKey(cat.emoji))) palette.unshift(cat.emoji);
+        grid.innerHTML = palette.map((e) => `<button type="button">${esc(e)}</button>`).join('');
+        markSelected();
+      };
+      const select = (value) => {
+        emoji = value; eIn.value = emoji; prev.textContent = emoji;
+        markSelected(); replay(prev, 'pop', 500);
+      };
+      grid.addEventListener('click', (e) => {
+        const b = e.target.closest('button'); if (!b) return;
+        select(b.textContent); haptic(5);
+      });
+      eIn.addEventListener('input', () => {
+        emoji = parseEmoji(eIn.value) || (editing && eIn.value.trim() === cat.emoji ? cat.emoji : '•');
+        prev.textContent = emoji; markSelected();
+      });
+      $('#c-library', el).onclick = () => emojiLibrary((added) => { drawEmojis(); if (added) select(added); });
+      drawEmojis();
+      $('#c-colors', el).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-c]'); if (!b) return;
+        color = b.dataset.c; prev.style.setProperty('--accent', color); replay(prev, 'pop', 500);
+        $$('#c-colors button', el).forEach((x) => x.classList.toggle('on', x === b)); haptic(5);
+      });
+      if (!editing) setTimeout(() => $('#c-name', el).focus(), 350);
+      $('#c-save', el).onclick = async () => {
+        const name = $('#c-name', el).value.trim();
+        if (!name) return toast('Give the item a name', { type: 'warn' });
+        const entered = eIn.value.trim();
+        const icon = !entered ? '•' : entered === cat?.emoji ? cat.emoji : parseEmoji(entered);
+        if (!icon) {
+          eIn.focus(); return toast('Enter one emoji or its Unicode code points', { type: 'warn' });
+        }
+        if (state.categories.some((c) => c.id !== cat?.id && c.name.toLowerCase() === name.toLowerCase())) return toast('An item with that name already exists', { type: 'warn' });
+        const rec = { ...(cat || { id: uid(), order: state.categories.length, archived: false }), name, emoji: icon, color, defaultAmount: num($('#c-def', el).value) };
+        await DB.put('categories', rec);
+        if (cat) Object.assign(cat, rec); else state.categories.push(rec);
+        dirty(); close(); render({ animate: false });
+        toast(editing ? 'Item saved' : `${esc(icon)} ${esc(name)} added`, { type: 'success' });
+        onSaved?.(cat || rec);
+      };
+      $('#c-arch', el)?.addEventListener('click', async () => {
+        cat.archived = !cat.archived;
+        await DB.put('categories', cat);
+        dirty(); close(); render({ animate: false });
+        toast(cat.archived ? 'Item archived' : 'Item restored');
+      });
+      $('#c-del', el)?.addEventListener('click', async () => {
+        if (!(await confirmSheet({ title: 'Delete item?', message: `“${esc(cat.name)}” will be removed from your global list.`, ok: 'Delete', danger: true }))) return;
+        await DB.del('categories', cat.id);
+        state.categories = state.categories.filter((c) => c.id !== cat.id);
+        dirty(); close(); render({ animate: false }); toast('Item deleted');
+      });
+    },
+  });
+}
+
+/* --------------------------------- settings ---------------------------------- */
+async function swVersion() {
+  const ctrl = navigator.serviceWorker?.controller;
+  if (!ctrl) return 'dev';
+  return new Promise((resolve) => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = (e) => resolve(e.data);
+    ctrl.postMessage({ type: 'GET_VERSION' }, [ch.port2]);
+    setTimeout(() => resolve('unknown'), 1500);
+  });
+}
+
+async function settingsSheet() {
+  const persisted = navigator.storage?.persisted ? await navigator.storage.persisted() : false;
+  const est = navigator.storage?.estimate ? await navigator.storage.estimate() : null;
+  const version = await swVersion();
+  openSheet({
+    title: 'Settings',
+    body: `
+      <label class="field"><span>Your name</span><input id="st-name" maxlength="20" placeholder="For the greeting" value="${esc(state.settings.name || '')}"></label>
+      <label class="field"><span>Currency</span><select id="st-cur">${CURRENCIES.map((c) => `<option ${c === state.settings.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" id="st-sound" ${state.settings.sound !== false ? 'checked' : ''}><span>🔊 Sound effects</span></label>
+      <div class="sheet-actions"><button class="btn primary grow" id="st-save">Save</button></div>
+      <span class="lbl">Your data</span>
+      <div class="card info-card">
+        <p class="small">💾 Stored on this device in IndexedDB${persisted ? ' · <span class="pos">protected from auto-cleanup</span>' : ''}${est ? ` · ${(est.usage / 1024).toFixed(0)} KB used` : ''}.</p>
+        <p class="small muted">App updates never touch your data. Export a backup now and then — it's your safety net if you switch phones.</p>
+      </div>
+      <div class="two">
+        <button class="btn ghost" id="st-export">⬇️ Export backup</button>
+        <label class="btn ghost file-btn">⬆️ Import backup<input type="file" id="st-import" accept="application/json,.json" hidden></label>
+      </div>
+      <span class="lbl">App</span>
+      <div class="two">
+        <button class="btn ghost" id="st-update">🔄 Check for update</button>
+        <button class="btn danger-ghost" id="st-wipe">Erase all data</button>
+      </div>
+      <p class="muted small center">SprintSaver v${esc(version)} · works offline</p>`,
+    onMount: (el, close) => {
+      $('#st-save', el).onclick = async () => {
+        state.settings = { ...state.settings, name: $('#st-name', el).value.trim(), currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
+        setSound(state.settings.sound);
+        await DB.setMeta('settings', state.settings);
+        close(); render(); sfx('coin'); toast('Settings saved', { type: 'success' });
+      };
+      // Preview the sound without committing the setting until Save.
+      $('#st-sound', el).onchange = (e) => { if (e.target.checked) { setSound(true); sfx('coin'); setSound(state.settings.sound !== false); } };
+      $('#st-export', el).onclick = async () => {
+        const data = await DB.exportAll();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `sprintsaver-backup-${today()}.json`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        toast('Backup downloaded', { type: 'success' });
+      };
+      $('#st-import', el).onchange = async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        try {
+          const data = JSON.parse(await file.text());
+          if (!(await confirmSheet({ title: 'Replace all data?', message: `Import ${data.sprints?.length || 0} sprints and ${data.expenses?.length || 0} expenses. Current data on this device will be replaced.`, ok: 'Import', danger: true }))) return;
+          await DB.importAll(data);
+          await load();
+          const g = game();
+          state.seenBadges = g.badges.filter((b) => b.unlocked).map((b) => b.id); state.lastLevel = g.level;
+          await DB.setMeta('badges', state.seenBadges); await DB.setMeta('level', state.lastLevel);
+          state.viewId = null; close(); render(); toast('Backup restored ✨', { type: 'success' });
+        } catch (err) { toast(`Import failed: ${esc(err.message)}`, { type: 'danger', duration: 4500 }); }
+      };
+      $('#st-update', el).onclick = async () => {
+        const reg = await navigator.serviceWorker?.getRegistration();
+        if (!reg) return toast('Updates are available once installed from the web', { type: 'warn' });
+        await reg.update().catch(() => {});
+        if (reg.waiting || reg.installing) toast('Update found — downloading…');
+        else toast("You're on the latest version ✓", { type: 'success' });
+      };
+      $('#st-wipe', el).onclick = async () => {
+        if (!(await confirmSheet({ title: 'Erase everything?', message: 'All sprints, expenses and items on this device will be deleted. Export a backup first if unsure.', ok: 'Erase', danger: true }))) return;
+        await DB.clearAll();
+        await load();
+        state.viewId = null; state.seenBadges = []; state.lastLevel = 1;
+        close(); render(); toast('All data erased');
+      };
+    },
+  });
+}
+
+/* ------------------------------- achievements -------------------------------- */
+let splashDone;
+const splashGone = new Promise((resolve) => { splashDone = resolve; });
+
+async function checkAchievements(g) {
+  const unlocked = g.badges.filter((b) => b.unlocked);
+  const fresh = unlocked.filter((b) => !state.seenBadges.includes(b.id));
+  const levelUp = g.level > state.lastLevel;
+  if (fresh.length) { state.seenBadges = unlocked.map((b) => b.id); DB.setMeta('badges', state.seenBadges); }
+  if (levelUp) { state.lastLevel = g.level; DB.setMeta('level', g.level); }
+  if (!fresh.length && !levelUp) return;
+  await splashGone;
+  if (levelUp) {
+    spotlight({
+      kind: 'level', eyebrow: 'LEVEL UP!', label: `Level up! You're now level ${g.level}, ${g.name}`,
+      art: `<div class="lvl-hex"><small>LEVEL</small><b>${g.level}</b></div>`,
+      title: esc(g.name),
+      sub: `${g.toNext.toLocaleString()} XP to level ${g.level + 1}. Keep stacking those savings!`,
+      onShow: () => { sfx('levelup'); haptic([20, 40, 20, 40, 80]); confetti({ count: 220, cannons: true }); },
+    });
+  }
+  if (fresh.length) {
+    const one = fresh.length === 1;
+    spotlight({
+      kind: 'badge', eyebrow: one ? 'NEW BADGE!' : 'NEW BADGES!', label: `Badge unlocked: ${fresh.map((b) => b.name).join(', ')}`,
+      art: fresh.slice(0, 3).map((b) => `<span class="medal xl"><span class="medal-ico">${b.icon}</span></span>`).join(''),
+      title: one ? esc(fresh[0].name) : `${fresh.length} badges unlocked`,
+      sub: one ? esc(fresh[0].desc) : esc(fresh.map((b) => b.name).join(' · ')),
+      onShow: () => { sfx('badge'); haptic([15, 30, 15]); confetti({ count: 120, y: 0.4 }); },
+    });
+  }
+}
+
+async function checkCompletedSprints(id = null) {
+  const celebrated = await DB.getMeta('celebrated', []);
+  const fresh = sprintsAsc().filter((s) => (!id || s.id === id) && status(s) === 'completed' && !celebrated.includes(s.id));
+  if (!fresh.length) return;
+  await DB.setMeta('celebrated', [...celebrated, ...fresh.map((s) => s.id)]);
+  await splashGone;
+  // Finishing a sprint usually also levels up / unlocks badges: let those spotlights play first
+  // so the star reveal isn't hidden behind them.
+  await spotlightIdle();
+  const s = fresh[fresh.length - 1], st = stats(s);
+  const won = st.remaining >= 0;
+  const stars = starCount(st);
+  const hasLive = state.sprints.some((x) => status(x) !== 'completed');
+  const timers = [];
+  openSheet({
+    title: won ? 'Stage cleared!' : 'Sprint complete',
+    cls: 'compact',
+    body: `<div class="celebrate">
+        <div class="celebrate-rays" aria-hidden="true"></div>
+        <div class="celebrate-ico">${won ? '🏆' : '💪'}</div>
+        ${starsHtml(stars, 'xl')}
+        <h2>${won ? `You saved ${money(st.remaining)}!` : `Over by ${money(-st.remaining)}`}</h2>
+        <p class="muted">${esc(s.name)}${s.endedManually ? ` · Ended ${fmtD(s.end)}` : ''} · ${won ? `${Math.round(st.rate * 100)}% of your budget stayed in your pocket.` : 'Every pro has an off-sprint. Next one is yours.'}</p>
+        <ul class="objectives">${objectives(st).map((o) => `<li class="${o.done ? 'done' : ''}"><i aria-hidden="true">${o.done ? '✓' : '✕'}</i>${o.label}</li>`).join('')}</ul>
+        <div class="mini-stats"><div><small>Spent</small><b>${money(st.spent)}</b></div><div><small>Items in limit</small><b>${st.items.filter((i) => i.planned && i.state !== 'over').length}/${st.items.filter((i) => i.planned).length}</b></div><div><small>No-spend days</small><b>${st.noSpendDays}</b></div></div>
+        <p class="small ${st.unplannedTotal ? 'unp-txt' : 'pos'}">${st.unplannedTotal ? `🎲 ${money(st.unplannedTotal)} unplanned across ${st.unplannedGroups.length} title${st.unplannedGroups.length === 1 ? '' : 's'}` : '🧭 Zero unplanned spending — no surprises!'}</p>
+      </div>
+      <div class="sheet-actions">${hasLive ? '<button class="btn primary grow" data-c="ok">Nice!</button>' : '<button class="btn primary grow" data-c="next">Start next sprint 🚀</button>'}</div>`,
+    onMount: (el, close) => {
+      $$('[data-c]', el).forEach((b) => (b.onclick = () => { close(); if (b.dataset.c === 'next') setTimeout(() => sprintSheet(null, { template: s }), 60); }));
+      // Chime + buzz as each star lands (matches the CSS star delays).
+      for (let i = 0; i < stars; i++) timers.push(setTimeout(() => { sfx('star', i); haptic(18); }, reduceMotion() ? 0 : 780 + i * 380));
+      if (won) timers.push(setTimeout(() => {
+        confetti({ count: 220, cannons: true }); coinBurst($('.celebrate-ico', el), { n: 14 }); sfx('coin');
+      }, reduceMotion() ? 0 : 780 + stars * 380));
+    },
+    onClose: () => timers.forEach(clearTimeout),
+  });
+}
+
+function badgeSheet(id) {
+  const b = game().badges.find((x) => x.id === id);
+  if (!b) return;
+  openSheet({
+    title: b.unlocked ? 'Badge earned' : 'Locked badge',
+    cls: 'compact',
+    body: `<div class="badge-show ${b.unlocked ? 'on' : ''}">
+        <span class="medal xl"><span class="medal-ico">${b.icon}</span>${b.unlocked ? '' : '<span class="medal-lock" aria-hidden="true">🔒</span>'}</span>
+        <h2>${esc(b.name)}</h2>
+        <p class="muted">${esc(b.desc)}</p>
+        <span class="chip ${b.unlocked ? 'status-active' : ''}">${b.unlocked ? 'Earned' : 'Not yet — keep going!'}</span>
+      </div>`,
+  });
+  if (b.unlocked) { sfx('badge'); haptic(12); } else sfx('tab');
+}
+
+/* ---------------------------------- actions ---------------------------------- */
+const actions = {
+  'add-expense': (d) => { sfx('pop'); expenseSheet({ catId: d.cat }); },
+  'edit-expense': (d) => expenseSheet({ id: d.id }),
+  'all-tx': (d) => allTxSheet(d.id),
+  'add-unplanned': () => { sfx('pop'); expenseSheet({ unplanned: true }); },
+  'unp-group': (d) => unplannedGroupSheet(d.key),
+  'plan-unp': (d) => planUnplanned(d.key),
+  'new-sprint': () => sprintSheet(),
+  'edit-sprint': (d) => sprintSheet(sprintById(d.id)),
+  'end-sprint': (d) => endSprint(d.id),
+  'dup-sprint': (d) => sprintSheet(null, { template: sprintById(d.id) }),
+  'sprint-menu': (d) => sprintMenu(d.id),
+  'switch-sprint': () => switchSprintSheet(),
+  'new-cat': () => categorySheet(),
+  'edit-cat': (d) => categorySheet(state.categories.find((c) => c.id === d.id)),
+  'emoji-library': () => emojiLibrary(),
+  badge: (d) => badgeSheet(d.id),
+  settings: () => settingsSheet(),
+  tab: (d) => setTab(d.tab),
+  'stats-focus': (d) => { state.statsId = d.id; sfx('tab'); render({ animate: false }); },
+};
+
+function setTab(tab) {
+  if (tab === state.tab) return;
+  const dir = Math.sign(TAB_ORDER.indexOf(tab) - TAB_ORDER.indexOf(state.tab));
+  state.tab = tab;
+  haptic(5); sfx('tab');
+  render({ dir });
+  scrollTo(0, 0);
+}
+
+document.addEventListener('click', (e) => {
+  const tab = e.target.closest('.tab[data-tab]');
+  if (tab) return setTab(tab.dataset.tab);
+  const el = e.target.closest('[data-act]');
+  if (!el || el.closest('.sheet')) return;
+  actions[el.dataset.act]?.(el.dataset, el);
+});
+// Non-button elements acting as buttons (e.g. the player card) respond to Enter/Space.
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role="button"][data-act]')) { e.preventDefault(); e.target.click(); }
+});
+addEventListener('resize', () => moveTabGlow(true));
+const topbar = $('.topbar');
+addEventListener('scroll', () => topbar.classList.toggle('scrolled', scrollY > 8), { passive: true });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { dirty(); render({ animate: false }); } });
+
+/* ------------------------------ service worker ------------------------------- */
+function showUpdate(worker) {
+  toast('✨ A new version of SprintSaver is ready', {
+    type: 'gold', action: 'Update', duration: 0,
+    onAction: () => { toast('Updating… your data stays safe 🔒'); worker.postMessage({ type: 'SKIP_WAITING' }); },
+  });
+}
+
+function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  let refreshing = false;
+  // The very first install also claims this page; only an update replacing an existing worker should reload.
+  let controlled = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!controlled) { controlled = true; return; }
+    if (refreshing) return;
+    refreshing = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    if (reg.waiting && navigator.serviceWorker.controller) showUpdate(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const nw = reg.installing;
+      nw?.addEventListener('statechange', () => {
+        if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdate(nw);
+      });
+    });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+    setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+  }).catch((err) => console.warn('SW registration failed', err));
+}
+
+/* ----------------------------------- boot ------------------------------------ */
+const RIPPLE = '.btn, .tab, .item-card, .tx, .cat-row, .menu button, .pick, .mini, .unp-row, .icon-btn, button.card, .level-card, .segmented button, .emoji-grid button, .badge, .link, .toast button';
+
+function hideSplash() {
+  const sp = $('#splash');
+  if (!sp) return splashDone();
+  sp.classList.add('hide');
+  setTimeout(() => { sp.remove(); splashDone(); }, reduceMotion() ? 0 : 450);
+}
+
+(async function init() {
+  initFx({ rippleSelector: RIPPLE });
+  try {
+    await load();
+  } catch (err) {
+    hideSplash();
+    view.innerHTML = `<section class="card pad"><h2>Storage unavailable</h2><p class="muted">${esc(err.message || err)}. Private browsing can block IndexedDB.</p></section>`;
+    return;
+  }
+  // Keep the splash up briefly so the logo animation reads, then reveal the app as it animates in.
+  if (!reduceMotion()) await new Promise((r) => setTimeout(r, Math.max(0, 700 - performance.now())));
+  render();
+  hideSplash();
+  registerSW();
+  navigator.storage?.persist?.().catch(() => {});
+  await checkCompletedSprints();
+  const params = new URLSearchParams(location.search);
+  if (params.get('action') === 'add') {
+    history.replaceState(null, '', location.pathname);
+    await splashGone;
+    setTimeout(() => expenseSheet(), 300);
+  }
+})();
