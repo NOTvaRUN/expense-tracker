@@ -297,6 +297,7 @@ function motivation(st) {
 /* ---------------------------------- render ----------------------------------- */
 const view = $('#view');
 const TAB_ORDER = ['home', 'stats', 'sprints', 'items'];
+const stableTabMotion = matchMedia('(pointer: coarse), (display-mode: standalone)');
 let heroPrev = { key: null, v: null };
 
 function render({ animate = true, dir = 0 } = {}) {
@@ -341,18 +342,24 @@ function renderHeader(g) {
 }
 
 let glowX = null;
+let glowAnimation;
 function moveTabGlow(instant = false) {
   const active = $('.tab.active'), glow = $('.tab-glow');
   if (!active || !glow) return;
   const x = active.offsetLeft, to = `translateX(${x}px)`;
   glow.style.width = `${active.offsetWidth}px`;
-  if (!instant && glowX !== null && glowX !== x && !reduceMotion()) {
-    // Squash-and-stretch slide between tabs.
-    glow.animate([
-      { transform: `translateX(${glowX}px)` },
-      { transform: `translateX(${(glowX + x) / 2}px) scale(1.3, .8)`, offset: 0.45 },
-      { transform: to },
-    ], { duration: 520, easing: 'cubic-bezier(.3,1.35,.5,1)' });
+  if (instant || glowX !== x) {
+    const from = getComputedStyle(glow).transform;
+    glowAnimation?.cancel();
+    if (!instant && glowX !== null && !reduceMotion()) {
+      glowAnimation = stableTabMotion.matches
+        ? glow.animate([{ transform: from }, { transform: to }], { duration: 220, easing: 'ease-out' })
+        : glow.animate([
+          { transform: from },
+          { transform: `translateX(${(glowX + x) / 2}px) scale(1.3, .8)`, offset: 0.45 },
+          { transform: to },
+        ], { duration: 520, easing: 'cubic-bezier(.3,1.35,.5,1)' });
+    }
   }
   glow.style.transform = to;
   glowX = x;
@@ -1675,7 +1682,7 @@ function setTab(tab) {
   const dir = Math.sign(TAB_ORDER.indexOf(tab) - TAB_ORDER.indexOf(state.tab));
   state.tab = tab;
   haptic(5); sfx('tab');
-  render({ dir });
+  render({ animate: !stableTabMotion.matches, dir });
   scrollTo(0, 0);
 }
 
