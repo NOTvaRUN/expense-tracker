@@ -78,6 +78,57 @@ test('viewing a new sprint keeps the final archive and recovers unsynced edits s
   assert.equal(store.pending.length, 0);
 });
 
+test('catalog notifications subscribe independently of sprint notifications and only once per connection', () => {
+  const store = new SharedStore(project);
+  const listeners = new Map(), received = [];
+  const subscribe = (key, handler) => {
+    assert.equal(listeners.has(key), false);
+    listeners.set(key, handler);
+    return () => listeners.delete(key);
+  };
+  const onCatalogChange = (change) => received.push(change);
+  store.subscribeCatalogChanges(onCatalogChange);
+  store.client = {
+    subscribeChanges: (handler) => subscribe('sprint', handler),
+    subscribeCatalogChanges: (handler) => subscribe('catalog', handler),
+  };
+  store.subscribeChanges(() => assert.fail('Catalog updates must not notify the sprint listener'));
+  store.subscribeCatalogChanges(onCatalogChange);
+  store.subscribeCatalogChanges(onCatalogChange);
+  const change = { revision: 3, actor: 'other-device' };
+  listeners.get('catalog')(change);
+  assert.deepEqual(received, [change]);
+
+  store.unsubscribeNotifications();
+  assert.equal(listeners.size, 0);
+  store.subscribeCatalogChanges(onCatalogChange);
+  listeners.get('catalog')(change);
+  assert.deepEqual(received, [change, change]);
+});
+
+test('the shared item catalog is queued separately and flushes once', async (t) => {
+  storage(t, fixture());
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  const sent = [];
+  store.client = {
+    uid: 'device-owner',
+    loadCatalog: async () => null,
+    saveCatalog: async (items) => { sent.push(items); return items; },
+  };
+  await store.queueCatalog([
+    { id: 'food', name: 'Food', emoji: '🍔', color: '#ff0000', defaultAmount: 500, order: 0, archived: false },
+  ]);
+  await store.queueCatalog([
+    { id: 'food', name: 'Food', emoji: '🍔', color: '#ff0000', defaultAmount: 750, order: 0, archived: false },
+  ]);
+  assert.equal(store.pendingCatalog.length, 2);
+  await store.flushCatalog();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0].defaultAmount, 750);
+  assert.equal(store.pendingCatalog.length, 0);
+});
+
 test('a running sprint blocks replacement; closed and naturally expired sprints allow it', async (t) => {
   for (const [sprint, expected] of [
     [{ id: 'open', name: 'Open', start: '2026-12-01', end: null, budget: 100, allocations: [] }, false],

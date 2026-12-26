@@ -34,8 +34,10 @@ export async function connectFirebase(config, emulator) {
   await authClient.authStateReady();
   const user = authClient.currentUser || (await auth.signInAnonymously(authClient)).user;
   const current = fs.doc(db, 'shared', 'current');
+  const catalog = fs.doc(db, 'sharedCatalog', 'items');
   const archive = (id) => fs.doc(db, 'sprintArchives', id);
   const changeRef = rtdb.ref(realtime, 'sprintChanges/current');
+  const catalogChangeRef = rtdb.ref(realtime, 'catalogChanges/current');
 
   const read = (snapshot) => {
     if (!snapshot.exists()) return null;
@@ -54,6 +56,40 @@ export async function connectFirebase(config, emulator) {
       return rtdb.onValue(changeRef, (snapshot) => {
         onChange(snapshot.exists() ? snapshot.val() : null);
       }, (err) => onChange({ error: err.code || err.message }));
+    },
+    subscribeCatalogChanges(onChange) {
+      return rtdb.onValue(catalogChangeRef, (snapshot) => {
+        onChange(snapshot.exists() ? snapshot.val() : null);
+      }, (err) => onChange({ error: err.code || err.message }));
+    },
+    async publishCatalogChange() {
+      await rtdb.runTransaction(catalogChangeRef, (before) => ({
+        revision: (before?.revision || 0) + 1,
+        actor: user.uid,
+        changedAt: Date.now(),
+      }));
+    },
+    async loadCatalog() {
+      const snapshot = await fs.getDoc(catalog);
+      if (!snapshot.exists()) return null;
+      const data = snapshot.data();
+      if (!Array.isArray(data.items) || data.items.length > 200) throw new Error('Firebase item catalog is invalid.');
+      return data.items;
+    },
+    async saveCatalog(items) {
+      const clean = items.map((item, order) => ({
+        id: item.id,
+        name: String(item.name || '').slice(0, 40),
+        emoji: String(item.emoji || '').slice(0, 160),
+        color: /^#[0-9a-f]{6}$/i.test(item.color) ? item.color : '#777777',
+        defaultAmount: Number.isFinite(item.defaultAmount) ? Math.max(0, item.defaultAmount) : 0,
+        order: Number.isFinite(item.order) ? item.order : order,
+        archived: item.archived === true,
+        updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
+      })).filter((item) => /^[a-zA-Z0-9_-]{1,100}$/.test(item.id) && item.name);
+      await fs.setDoc(catalog, { items: clean, updatedAt: fs.serverTimestamp(), updatedBy: user.uid });
+      await this.publishCatalogChange();
+      return clean;
     },
     async publishChange(sprintId) {
       await rtdb.runTransaction(changeRef, (before) => {

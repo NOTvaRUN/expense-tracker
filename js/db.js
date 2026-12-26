@@ -86,6 +86,24 @@ export const DB = {
   setMeta(key, value) {
     return this.put('meta', { key, value });
   },
+  async recordGameProgress(ids, level) {
+    const db = await openDB();
+    const tx = db.transaction('meta', 'readwrite');
+    const meta = tx.objectStore('meta');
+    const savedBadges = meta.get('badges'), savedLevel = meta.get('level');
+    let record;
+    savedLevel.onsuccess = () => {
+      const badges = new Set(savedBadges.result?.value || []);
+      const oldLevel = savedLevel.result?.value ?? 1;
+      const fresh = ids.filter((id) => !badges.has(id));
+      fresh.forEach((id) => badges.add(id));
+      record = { badges: [...badges], fresh, level: Math.max(level, oldLevel), levelUp: level > oldLevel };
+      if (fresh.length) meta.put({ key: 'badges', value: record.badges });
+      if (record.levelUp) meta.put({ key: 'level', value: record.level });
+    };
+    await completed(tx);
+    return record;
+  },
   async commitSync(rows, keys = [], history = null) {
     const db = await openDB();
     const tx = db.transaction(history ? ['sync', 'categories', 'sprints', 'expenses'] : ['sync'], 'readwrite');

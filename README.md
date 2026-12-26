@@ -12,7 +12,8 @@ A gamified, offline-first budget tracker built as an installable PWA, using only
 - **Emoji library**: open **Items → Emoji library** or open it from the item editor. Save emoji from your keyboard, paste them, or enter Unicode code points (for example `U+1F98A` for 🦊). Saved emoji appear in the item picker and are included in backups. Removing one from the library doesn't change items that already use it.
 - **Reuse plans**: copy a plan from another sprint, start a new sprint from an existing one, apply one sprint's plan to another, or save a plan as the item defaults.
 - **Dashboard**: a 300–900 Saver Score, lifetime savings, charts for budget vs spent, savings per sprint, spending by item and spending pace, plus a sprint table.
-- **Game elements**: XP and levels, savings streaks, 12 collectible badge medals, 3-star ratings for finished sprints ("stages"), and full-screen *Level up!* / *New badge!* moments.
+- **Achievements and XP**: 48 badges across Starter, Skilled, Expert and Legendary tiers. Expand a tier under **Dashboard → Achievements** to see progress and XP rewards. Challenges range from logging your first expense to earning 3 stars in 7 consecutive tracked sprints or logging expenses in 12 consecutive months. A tracked sprint is finished, lasts at least 7 days, and has expenses on at least 3 different days. Each badge grants XP once, on top of the usual XP for logging and sprint results. Existing badges and qualifying history count, and earned rewards are kept on this device and included in full backups.
+- **Sprint results**: savings streaks, 3-star ratings for finished sprints ("stages"), and full-screen *Level up!* / *New badge!* moments.
 - **Game feel**: a rounded game font, chunky 3D buttons, a slot-machine "left to spend" counter, striped HP-style progress bars, XP orbs that fly into your level badge, damage numbers when you spend, screen flashes when you go over budget, confetti cannons, touch ripples, a starfield background, a splash screen, and haptic feedback.
 - **Mobile navigation**: on touch devices and in the installed app, bottom tabs switch without scaling the page or tab icons.
 - **Sound effects**: tiny chiptune sounds synthesised in the browser (no audio files). Turn them off in **Settings → Sound effects**.
@@ -26,32 +27,19 @@ The personal app remains usable without a Firebase project. For a trusted group 
 
 1. Create a Firebase project on the **Spark** plan. Enable **Authentication → Sign-in method → Anonymous**, create the default **Cloud Firestore** database in **Production mode**, and register a Firebase **Web app**.
 2. Publish [`firestore.rules`](firestore.rules) and the index exemptions in [`firestore.indexes.json`](firestore.indexes.json) using `npx firebase-tools deploy --only firestore --project YOUR_PROJECT_ID`. Use the explicit project ID; no project configuration or secrets belong in this repository. Do not use Firestore test-mode rules.
-3. On each device, save a **name and profile emoji** in Settings, and match the workspace currency. Open **Settings → Shared sprint · Firebase**, and paste the web app fields in JSON format (double-quoted keys and values): `{"apiKey":"…","projectId":"…","appId":"…","databaseURL":"https://YOUR_PROJECT-default-rtdb.firebaseio.com"}`. Include `databaseURL` when a Firebase Realtime Database is enabled. Do not paste keys from a service account. The web configuration is saved in the browser, not in backup files.
+3. On each device, save a **name and profile emoji** in Settings, and match the workspace currency. Open **Settings → Firebase connection**, and paste the web app fields in JSON format (double-quoted keys and values): `{"apiKey":"…","projectId":"…","appId":"…","databaseURL":"https://YOUR_PROJECT-default-rtdb.firebaseio.com"}`. Include `databaseURL` when a Firebase Realtime Database is enabled. Do not paste keys from a service account. The web configuration is saved in the browser, not in backup files.
 4. Reopen the Firebase sheet, copy the displayed **Device ID**, and send it privately to the project owner. In Firestore, the owner adds a document named exactly that ID in the `members` collection, with a string `role` field: `owner` for a device allowed to manage the sprint, or `member` for a device that can read the sprint and log/edit its own expenses. Approval is per browser profile; clearing site data generally requires reapproval.
-5. Tap **Sync now**. On an owner device, choose **Start a shared sprint**. Other devices see **View** after opening the app or syncing. Personal sprints are never uploaded automatically.
+5. The app syncs automatically after connection. When Firebase is configured, tapping **New sprint** on the Sprints screen creates the sprint in Firebase after owner authorization. Other devices receive the update and can choose **View** when a new sprint replaces the current one. Personal sprints are never uploaded automatically unless Firebase is configured.
 
-The app reads one current sprint document on launch (security rules can also read the device's membership record). Expense edits are saved locally immediately, then grouped into one cloud update after about five seconds while the app is open. After each batch, the app performs one server-read verification before clearing the queue. Firebase Realtime Database listens to a tiny change marker (`revision`, sprint ID and device ID) and shows a **Sync** toast to the other devices; it does not stream or store expenses. Closing early or losing your connection leaves edits in the local queue. On reopen, the app retries for the current sprint; use **Sync now** to retry sooner. Devices write only their own expense fields, so concurrent entries on different phones do not overwrite each other. Shared sprints are capped at 1,000 expenses or approximately 750 KB per device's latest view, with Firestore's document limits also applying. The dashboard groups expenses by device identity and displays the name and emoji supplied at logging time.
+The app reads one current sprint document on launch (security rules can also read the device's membership record). Expense edits are saved locally immediately, then grouped into one cloud update after about five seconds while the app is open. After each batch, the app performs one server-read verification before clearing the queue. Firebase Realtime Database listens to a tiny change marker (`revision`, sprint ID and device ID) and tells other devices to refresh automatically; it does not stream or store expenses. Closing early or losing your connection leaves edits in the local queue. On reconnect or app foreground, the app automatically retries the current sprint. Devices write only their own expense fields, so concurrent entries on different phones do not overwrite each other. Shared sprints are capped at 1,000 expenses or approximately 750 KB per device's latest view, with Firestore's document limits also applying. The dashboard groups expenses by device identity and displays the name and emoji supplied at logging time.
+
+When Firebase is connected, global items and default amounts are stored separately in `sharedCatalog/items`. Connecting a new device uploads local items only when the catalog document does not exist; an existing Firebase catalog is authoritative and is copied to IndexedDB. Adding, editing, archiving, deleting, restoring, or changing item defaults is saved locally immediately and flushed to Firebase after a short batch interval. A separate Realtime Database marker notifies other devices, which receive a countdown toast and refresh the item catalog automatically unless cancelled. Catalog data is retained across sprint rollover and does not affect the 30-day sprint archive lifecycle.
 
 When an owner starts a new shared sprint, the old one is archived atomically. Other devices can tap **View** to save the prior sprint locally (the server archive is used while available), or import an available archive from the Firebase sheet. After 30 days Firestore rules stop serving that archive and the Firebase sheet marks it for owner deletion. Cleanup is **manual** so it works on Spark without paid TTL or a scheduled function. If a device missed that window, it can keep its last cached copy, which may be incomplete. If it has queued changes for a closed sprint, those edits can be kept in a separate local copy.
 
 The cloud owner cannot replace a running sprint. Open-ended sprints must be ended manually, and fixed-date sprints cannot be replaced until their end date is in the past. Editing the current sprint remains allowed. The app disables the **Start shared sprint** action, and Firestore also rejects a replacement transaction without an eligible closed sprint, preventing stale-phone or two-owner races.
 
 To share a saved sprint, use **Sprints → sprint menu → Share sprint history** and select WhatsApp. If file sharing isn't supported, the app downloads a JSON file to attach manually. The recipient saves that file and chooses **Settings → Import shared sprint history**. This adds one sprint, not a full replacement. The file includes amounts, dates, notes, and the authors' chosen names/emojis; send it only to intended recipients.
-
-You must deploy the security rules before shared data access will work. The app also needs Firebase Authentication and the Firestore database to be enabled.
-
-Deploy from your project folder:
-
-
-This deploys:
-
-firestore.rules
-database.rules.json
-Firestore indexes
-If you only need expenses and sprints—without realtime notifications—deploying firestore.rules is mandatory. Deploying database.rules.json is needed for the automatic change toast. Until deployment completes, Firebase may use your project’s existing rules and deny access.
-
-npx firebase-tools login
-npx firebase-tools deploy --only firestore,database --project YOUR_PROJECT_ID
 
 ## Deploy to GitHub Pages
 
@@ -80,7 +68,7 @@ Service workers need `http://localhost` or HTTPS, so serve the folder with any s
 npx serve .
 ```
 
-Run the shared-store tests with `node --test tests/shared-store.test.mjs` (Node.js 22+). To exercise the actual security rules, start the Auth and Firestore emulators with `npx firebase-tools emulators:start --only auth,firestore --project demo-sprintsaver`, open the local app with `?firebase-emulator`, and use a dummy web configuration with `projectId` set to `demo-sprintsaver`. The emulator requires Java.
+Run the tests with `node --test` (Node.js 22+). To exercise the actual security rules, start the Auth and Firestore emulators with `npx firebase-tools emulators:start --only auth,firestore --project demo-sprintsaver`, open the local app with `?firebase-emulator`, and use a dummy web configuration with `projectId` set to `demo-sprintsaver`. The emulator requires Java.
 
 ## Structure
 
@@ -89,10 +77,13 @@ index.html            App shell
 manifest.webmanifest  PWA manifest
 sw.js                 Service worker (offline cache and update flow)
 css/styles.css        All styles and animations
-js/app.js             State, views, sheets, gamification
+js/app.js             State, views and sheets
+js/game.js            Achievement goals, XP, levels and sprint stars
 js/db.js              IndexedDB wrapper and migrations
 js/charts.js          Dependency-free SVG charts
 js/fx.js              Confetti, odometer numbers, XP orbs, level-up overlays, sounds, ripples
 fonts/                Fredoka font (SIL Open Font License, see fonts/OFL.txt)
 icons/                App icons (PNG and maskable, plus SVG)
 ```
+
+npx firebase-tools deploy --only firestore --project YOUR_PROJECT_ID

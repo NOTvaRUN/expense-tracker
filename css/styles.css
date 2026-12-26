@@ -58,6 +58,31 @@ body.no-scroll { overflow: hidden; }
 button, input, select, label, a { font: inherit; color: inherit; touch-action: manipulation; }
 button { cursor: pointer; border: 0; background: none; padding: 0; }
 button:disabled { cursor: not-allowed; opacity: 0.55; filter: saturate(0.6); }
+body.sync-lock,
+body.sync-lock * { cursor: wait; }
+body.sync-lock button,
+body.sync-lock input,
+body.sync-lock select,
+body.sync-lock textarea,
+body.sync-lock a,
+body.sync-lock [data-act],
+body.sync-lock [data-tab],
+body.sync-lock .backdrop,
+body.sync-lock .sheet,
+body.sync-lock [data-a] { pointer-events: none !important; }
+#sync-indicator {
+  position: fixed; left: 50%; bottom: calc(96px + var(--safe-b)); z-index: 79;
+  transform: translate(-50%, 24px) scale(0.94); opacity: 0; pointer-events: none;
+  max-width: calc(100% - 24px); display: flex; align-items: center; gap: 9px;
+  padding: 11px 14px; border: 1px solid rgba(255, 213, 74, 0.45); border-radius: 99px;
+  background: rgba(22, 15, 58, 0.96); color: var(--text);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48), 0 0 24px rgba(255, 213, 74, 0.12);
+  font-size: 0.82rem; font-weight: 700; white-space: nowrap;
+  transition: opacity 0.2s, transform 0.35s var(--spring);
+}
+#sync-indicator.show { opacity: 1; transform: translate(-50%, 0) scale(1); }
+.sync-spinner { width: 18px; height: 18px; flex: none; border-radius: 50%; border: 2px solid rgba(255,255,255,.18); border-top-color: var(--gold); animation: syncSpin 0.8s linear infinite; }
+@keyframes syncSpin { to { transform: rotate(360deg); } }
 h1, h2, h3 { margin: 0; font-weight: 700; letter-spacing: -0.01em; }
 p { margin: 0; }
 svg { flex: none; }
@@ -752,15 +777,23 @@ input[type="number"] { -moz-appearance: textfield; }
 .chips-scroll .pick { flex: none; }
 
 /* badges / medals */
-.badges { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.achievement-list { display: grid; gap: 10px; }
+.badge-tier { padding: 0 10px; }
+.badge-tier summary { cursor: pointer; padding: 11px 4px; }
+.badge-tier summary span { float: right; }
+.badge-tier[data-badge-tier="expert"] summary strong { color: var(--violet); }
+.badge-tier[data-badge-tier="legendary"] summary strong { color: var(--gold); }
+.badge-xp { color: var(--gold); font-weight: 700; }
+.badges { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px 0 12px; }
 .badge {
   position: relative; overflow: hidden; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 14px 6px 12px; border-radius: 20px;
   background: linear-gradient(180deg, rgba(40, 30, 88, 0.9), rgba(25, 18, 58, 0.9)); border: 1px solid var(--line);
   box-shadow: 0 4px 0 rgba(8, 4, 24, 0.7); transition: transform 0.14s, box-shadow 0.14s;
 }
 .badge:active { transform: translateY(3px); box-shadow: 0 1px 0 rgba(8, 4, 24, 0.7); }
-.badge b { font-size: 0.76rem; }
-.badge small { font-size: 0.6rem; color: var(--muted); line-height: 1.3; }
+.badge b { font-size: 0.78rem; }
+.badge small, .badge .badge-xp { font-size: 0.7rem; line-height: 1.3; }
+.badge small { color: var(--muted); margin-top: auto; }
 .badge.on { border-color: rgba(255, 213, 74, 0.45); background: radial-gradient(90% 70% at 50% 25%, rgba(255, 213, 74, 0.2), transparent 70%), linear-gradient(180deg, rgba(56, 42, 120, 0.95), rgba(30, 22, 68, 0.95)); box-shadow: 0 4px 0 #3d2a00, 0 0 20px rgba(255, 213, 74, 0.1); }
 .badge.on::after { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, 0.18) 50%, transparent 65%); transform: translateX(-120%); animation: shine 5s ease-in-out infinite; animation-delay: calc(var(--k, 0) * 0.4s); pointer-events: none; }
 .view.enter .badge { animation: cardIn 0.5s var(--spring) both; animation-delay: calc(120ms + var(--k, 0) * 45ms); }
@@ -884,7 +917,7 @@ th:not(:first-child), td:not(:first-child) { text-align: right; }
 /* ------------------------------------ media ---------------------------------- */
 @media (min-width: 600px) {
   .items-grid { grid-template-columns: repeat(3, 1fr); }
-  .badges { grid-template-columns: repeat(4, 1fr); }
+  .badges { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; animation-delay: 0s !important; transition-duration: 0.001ms !important; }

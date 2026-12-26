@@ -4,6 +4,7 @@ import { confetti, coinBurst, countUp, odometer, flyTo, floatText, flash, replay
 import { parseFirebaseConfig } from './firebase-sync.js';
 import { SharedStore } from './shared-store.js';
 import { readSprintFile, writeSprintFile } from './sprint-data.js';
+import { ACHIEVEMENT_TIERS, gameProgress, objectives, starCount } from './game.js';
 
 /* ---------------------------------- helpers ---------------------------------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -34,7 +35,6 @@ const monthName = (s) => toDate(s).toLocaleDateString(undefined, { month: 'short
 const PALETTE = ['#3ef0b0', '#8b7bff', '#ffb547', '#ff6b9a', '#4cc9ff', '#f5d77a', '#ff7a45', '#b8f55b', '#c77dff', '#5eead4'];
 const EMOJIS = ['🍫', '🥤', '🍔', '🛒', '🚕', '🎮', '☕', '🍕', '🎬', '👕', '💡', '📱', '🏋️', '✈️', '🎁', '💊', '📚', '🐶', '⛽', '🍺', '💄', '🏠', '🧾', '💸'];
 const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'JPY', 'AUD', 'CAD', 'CHF'];
-const LEVELS = ['Rookie', 'Penny Pincher', 'Smart Spender', 'Budget Ninja', 'Vault Keeper', 'Money Monk', 'Wealth Wizard', 'Savings Legend'];
 
 // Keep flags, keycaps and joined emoji together in both the picker and toasts.
 const LEAD_EMOJI = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)/u;
@@ -57,10 +57,28 @@ const state = {
   viewId: null, tab: 'home', statsId: null,
   seenBadges: [], lastLevel: 1,
 };
-let statCache = new Map();
+let statCache = new Map(), statDate = today();
 const dirty = () => { statCache = new Map(); };
 const FIREBASE_CONFIG = 'sprintsaver-firebase';
-let shared, sharedError = '', sharedBusy = false, syncTimer;
+let shared, sharedError = '', sharedBusy = false, syncTimer, catalogTimer;
+let syncCancelled = false, syncLockControls = [];
+const syncIndicator = () => $('#sync-indicator');
+function setSyncIndicator(active, label = 'Syncing with Firebase…') {
+  document.body.classList.toggle('sync-lock', !!active);
+  const el = syncIndicator();
+  if (!el) return;
+  el.classList.toggle('show', !!active);
+  el.setAttribute('aria-hidden', active ? 'false' : 'true');
+  $('#sync-label', el).textContent = label;
+  if (active) {
+    syncLockControls = $$('button,input,select,textarea,a', document)
+      .filter((control) => !control.disabled)
+      .map((control) => { control.disabled = true; return control; });
+  } else {
+    syncLockControls.forEach((control) => { if (control.isConnected) control.disabled = false; });
+    syncLockControls = [];
+  }
+}
 const isShared = (id) => !!id && id === shared?.cached?.sprint.id;
 const hasProfile = () => !!state.settings.name?.trim() && !!parseEmoji(state.settings.emoji || '');
 const errorText = (err) => esc(err?.message || err || 'Unknown error');
@@ -81,6 +99,7 @@ async function sharedAction(work, { refreshView = true } = {}) {
     return false;
   }
   sharedBusy = true;
+  setSyncIndicator(true);
   try {
     await work();
     sharedError = '';
@@ -93,8 +112,47 @@ async function sharedAction(work, { refreshView = true } = {}) {
     return false;
   } finally {
     sharedBusy = false;
+    setSyncIndicator(false);
     if (refreshView) render({ animate: false });
   }
+}
+
+async function refreshCatalog(notify = false) {
+  if (!shared || !hasProfile()) return false;
+  try {
+    const remote = await shared.loadCatalog();
+    if (remote) {
+      const ids = new Map(remote.map((item) => [item.id, item]));
+      const merged = remote.map((item) => ({ ...item }));
+      for (const local of state.categories) {
+        if (!ids.has(local.id)) merged.push({ ...local, updatedAt: local.updatedAt || Date.now() });
+      }
+      merged.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      await DB.putMany('categories', merged);
+      state.categories = merged;
+      shared.catalog = merged;
+      dirty();
+    } else if (state.categories.length) {
+      await shared.queueCatalog(state.categories);
+      await shared.flushCatalog();
+    }
+    render({ animate: false });
+    return true;
+  } catch (err) {
+    toast(`Could not sync item catalog: ${errorText(err)}`, { type: 'warn', duration: 5000 });
+    return false;
+  }
+}
+
+async function persistSharedCatalog() {
+  if (!shared || !hasProfile()) return;
+  await shared.queueCatalog(state.categories);
+  if (catalogTimer) clearTimeout(catalogTimer);
+  catalogTimer = setTimeout(async () => {
+    catalogTimer = undefined;
+    if (sharedBusy) return persistSharedCatalog();
+    await sharedAction(async () => { await shared.flushCatalog(); });
+  }, 5000);
 }
 
 async function refreshShared() {
@@ -105,12 +163,35 @@ async function refreshShared() {
       if (!change || change.error || change.actor === shared.device) return;
       if (shared.notificationRevision === change.revision) return;
       shared.notificationRevision = change.revision;
-      toast('A team member updated the shared sprint', {
-        type: 'info', action: 'Sync', duration: 8000,
-        onAction: () => { refreshShared(); },
+      let cancelled = false;
+      toast('The shared sprint was updated. It will sync automatically — cancel below', {
+        type: 'info',
+        action: 'Cancel',
+        duration: 8000,
+        onAction: () => { cancelled = true; },
+        onClose: () => {
+          if (!cancelled) setTimeout(() => {
+            if (sharedBusy) setTimeout(() => refreshShared(), 400);
+            else void refreshShared();
+          }, 300);
+        },
+      });
+    });
+    shared.subscribeCatalogChanges((change) => {
+      if (!change || change.error || change.actor === shared.device) return;
+      if (shared.catalogRevision === change.revision) return;
+      shared.catalogRevision = change.revision;
+      let cancelled = false;
+      toast('The shared item list was updated. It will sync automatically', {
+        type: 'info',
+        action: 'Cancel',
+        duration: 8000,
+        onAction: () => { cancelled = true; },
+        onClose: () => { if (!cancelled) setTimeout(() => refreshCatalog(true), 300); },
       });
     });
     await shared.refresh();
+    await refreshCatalog(false);
     addSharedToState();
   });
   if (ok && !shared.hasNewSprint && shared.pending.length) scheduleSync();
@@ -178,8 +259,7 @@ async function load() {
 }
 
 /* -------------------------------- computations ------------------------------- */
-const status = (s) => {
-  const t = today();
+const status = (s, t = today()) => {
   return s.endedManually ? 'completed' : t < s.start ? 'upcoming' : s.end && t > s.end ? 'completed' : 'active';
 };
 const sprintDates = (s, format) => s.end
@@ -201,6 +281,8 @@ const expMeta = (e) => (e.unplanned ? { emoji: '🎲', name: e.title || 'Unplann
 const unpKey = (e) => expMeta(e).name.trim().toLowerCase();
 
 function stats(s) {
+  const t = today();
+  if (t !== statDate) { statDate = t; dirty(); }
   if (statCache.has(s.id)) return statCache.get(s.id);
   const ex = state.expenses.filter((e) => e.sprintId === s.id);
   const spent = round2(sum(ex, (e) => e.amount));
@@ -226,7 +308,7 @@ function stats(s) {
   });
   const unplannedTotal = round2(sum(unplanned, (e) => e.amount));
 
-  const st = status(s), t = today();
+  const st = status(s, t);
   const totalDays = s.end ? diffDays(s.start, s.end) + 1 : null;
   const elapsed = st === 'upcoming' ? 0 : st === 'completed' ? totalDays : diffDays(s.start, t) + 1;
   const daysLeft = totalDays === null ? null : st === 'active' ? diffDays(t, s.end) + 1 : st === 'upcoming' ? totalDays : 0;
@@ -276,56 +358,8 @@ function unplannedHistory() {
     .sort((a, b) => (b.nSprints - a.nSprints) || (b.total - a.total));
 }
 
-const BADGES = [
-  { id: 'first', icon: '🚀', name: 'Lift-off', desc: 'Create your first sprint' },
-  { id: 'log10', icon: '✍️', name: 'Tracker', desc: 'Log 10 expenses' },
-  { id: 'planner', icon: '🧩', name: 'Master Planner', desc: 'Split 100% of a sprint budget' },
-  { id: 'nospend', icon: '🧘', name: 'Zen Mode', desc: '3 no-spend days in one sprint' },
-  { id: 'under', icon: '🛡️', name: 'Shield Up', desc: 'Finish a sprint under budget' },
-  { id: 'perfect', icon: '🎯', name: 'Bullseye', desc: 'Finish a sprint with every item in limit' },
-  { id: 'nosurprise', icon: '🧭', name: 'No Surprises', desc: 'Finish a sprint with zero unplanned spend' },
-  { id: 'save20', icon: '💎', name: 'Diamond Hands', desc: 'Save 20% of a sprint budget' },
-  { id: 'save50', icon: '👑', name: 'Royal Saver', desc: 'Save 50% of a sprint budget' },
-  { id: 'streak3', icon: '🔥', name: 'On Fire', desc: '3 sprints under budget in a row' },
-  { id: 'log100', icon: '📒', name: 'Bookkeeper', desc: 'Log 100 expenses' },
-  { id: 'lvl5', icon: '⚡', name: 'Supercharged', desc: 'Reach level 5' },
-];
-
 function game() {
-  const all = sprintsAsc();
-  const done = all.filter((s) => status(s) === 'completed');
-  const f = { first: all.length > 0, log10: state.expenses.length >= 10, log100: state.expenses.length >= 100 };
-  let xp = state.expenses.length * 2 + all.length * 25;
-  let streak = 0, bestStreak = 0, saved = 0;
-  for (const s of done) {
-    const st = stats(s);
-    saved += st.remaining;
-    if (st.remaining >= 0) {
-      xp += 100 + Math.round(Math.max(0, st.rate) * 300);
-      streak++; f.under = true;
-      if (st.items.every((i) => i.state !== 'over')) f.perfect = true;
-      if (st.spent > 0 && st.unplannedTotal === 0) f.nosurprise = true;
-    } else streak = 0;
-    bestStreak = Math.max(bestStreak, streak);
-    xp += 15 * st.items.filter((i) => i.planned && i.spent <= i.limit).length;
-    if (st.rate >= 0.2) f.save20 = true;
-    if (st.rate >= 0.5) f.save50 = true;
-  }
-  for (const s of all) {
-    const st = stats(s);
-    if (s.budget > 0 && Math.abs(st.allocated - s.budget) < 0.01) f.planner = true;
-    if (st.noSpendDays >= 3) f.nospend = true;
-  }
-  f.streak3 = bestStreak >= 3;
-  const level = Math.floor((Math.sqrt(1 + (8 * xp) / 100) - 1) / 2) + 1;
-  f.lvl5 = level >= 5;
-  const base = (100 * (level - 1) * level) / 2, next = (100 * level * (level + 1)) / 2;
-  return {
-    xp, level, name: LEVELS[Math.min(level - 1, LEVELS.length - 1)],
-    progress: ((xp - base) / (next - base)) * 100, toNext: next - xp,
-    streak, bestStreak, saved: round2(saved), doneCount: done.length,
-    badges: BADGES.map((b) => ({ ...b, unlocked: !!f[b.id] || state.seenBadges.includes(b.id) })),
-  };
+  return gameProgress(sprintsAsc().map(stats), state.expenses.length, state.seenBadges, today());
 }
 
 // "Saver score" 300–900, inspired by credit scores: savings rate + item discipline.
@@ -347,13 +381,6 @@ function saverScore() {
 const scoreLabel = (s) => (s < 500 ? 'Needs work' : s < 650 ? 'Getting there' : s < 780 ? 'Great' : 'Elite');
 const scoreTier = (s) => (s < 500 ? 1 : s < 650 ? 2 : s < 780 ? 3 : 4);
 
-// Each finished sprint is a "stage" worth up to 3 stars, one per objective met.
-const objectives = (st) => [
-  { label: 'Finish under budget', done: st.remaining >= 0 },
-  { label: 'Keep every item in its limit', done: st.items.every((i) => i.state !== 'over') },
-  { label: 'Save 20% or more of the budget', done: st.rate >= 0.2 },
-];
-const starCount = (st) => objectives(st).filter((o) => o.done).length;
 const STAR_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6l2.83 5.97 6.55.78-4.85 4.47 1.29 6.47L12 17.06 6.18 20.3l1.29-6.47L2.62 9.35l6.55-.78z"/></svg>';
 const starsHtml = (n, cls = '') => `<span class="stars-row ${cls}" role="img" aria-label="${n} of 3 stars">${[0, 1, 2].map((i) => `<i class="${i < n ? 'on' : ''}" style="--n:${i}">${STAR_SVG}</i>`).join('')}</span>`;
 const sectionH = (ico, title, side = '') => `<div class="section-h"><h2><span class="sh-ico" aria-hidden="true">${ico}</span>${title}</h2>${side}</div>`;
@@ -394,15 +421,22 @@ const view = $('#view');
 const TAB_ORDER = ['home', 'stats', 'sprints', 'items'];
 const stableTabMotion = matchMedia('(pointer: coarse), (display-mode: standalone)');
 let heroPrev = { key: null, v: null };
+const openBadgeTiers = new Set();
+view.addEventListener('toggle', (e) => {
+  const { badgeTier } = e.target.dataset;
+  if (!badgeTier) return;
+  if (e.target.open) openBadgeTiers.add(badgeTier);
+  else openBadgeTiers.delete(badgeTier);
+}, true);
 
-function render({ animate = true, dir = 0 } = {}) {
+function render({ animate = true, dir = 0, celebrate = true } = {}) {
   setupMoney();
   const g = game();
   renderHeader(g);
   const sharedNotice = state.tab === 'home' && shared?.hasNewSprint
     ? `<section class="card row"><span>New shared sprint: <b>${esc(shared.remote.sprint.name)}</b></span><button class="mini" data-act="view-shared">View</button></section>` : '';
   const queueNotice = state.tab === 'home' && shared?.pending.length
-    ? `<section class="card row"><span class="small">${shared.pending.length} shared change(s) saved on this device, not yet synced.</span><button class="mini" data-act="firebase">Sync</button></section>` : '';
+    ? `<section class="card row"><span class="small">${shared.pending.length} shared change(s) saved locally; syncing automatically.</span></section>` : '';
   view.innerHTML = sharedNotice + queueNotice + { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
   [...view.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 10)));
   view.style.setProperty('--dir', dir);
@@ -418,7 +452,7 @@ function render({ animate = true, dir = 0 } = {}) {
   countUp(view, money);
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
   moveTabGlow();
-  checkAchievements(g);
+  return checkAchievements(g, celebrate);
 }
 
 function renderHeader(g) {
@@ -644,8 +678,32 @@ function unplannedCard(st) {
   </section>`;
 }
 
+const badgeXp = (xp) => `+${xp.toLocaleString()} XP`;
+const badgeProgress = (b) => `${b.progress.toLocaleString()} / ${b.target.toLocaleString()}`;
+
+function renderAchievements(g) {
+  const earned = g.badges.filter((b) => b.unlocked).length;
+  return `
+    ${sectionH('🏅', 'Achievements', `<span class="chip">${earned}/${g.badges.length} earned</span>`)}
+    <section class="achievement-list" aria-label="Achievement tiers">
+      <p class="small muted"><b class="badge-xp">${g.achievementXp.toLocaleString()} XP earned from achievements.</b> A tracked sprint lasts 7+ days and has expenses on at least 3 different days.</p>
+      ${ACHIEVEMENT_TIERS.map((tier) => {
+        const badges = g.badges.filter((b) => b.tier === tier.id);
+        return `<details class="card badge-tier" data-badge-tier="${tier.id}" ${openBadgeTiers.has(tier.id) ? 'open' : ''}>
+          <summary><strong>${tier.name}</strong><span class="muted small">${badges.filter((b) => b.unlocked).length}/${badges.length} earned</span></summary>
+          <div class="badges">${badges.map((b, k) => `
+            <button class="badge ${b.unlocked ? 'on' : ''}" data-act="badge" data-id="${b.id}" style="--k:${Math.min(k, 8)}"
+              aria-label="${b.name}: ${b.desc}. ${b.unlocked ? 'Earned' : `Locked, ${b.progress} of ${b.target}`}. ${badgeXp(b.xp)}">
+              <span class="medal" aria-hidden="true"><span class="medal-ico">${b.icon}</span>${b.unlocked ? '' : '<span class="medal-lock">🔒</span>'}</span>
+              <b>${b.name}</b><small>${b.unlocked ? 'Earned' : badgeProgress(b)}</small><span class="badge-xp">${badgeXp(b.xp)}</span>
+            </button>`).join('')}</div>
+        </details>`;
+      }).join('')}
+    </section>`;
+}
+
 function renderStats(g) {
-  if (!state.sprints.length) return emptyHome();
+  if (!state.sprints.length) return emptyHome() + renderAchievements(g);
   const asc = sprintsAsc();
   const all = asc.map(stats);
   const done = all.filter((x) => x.status === 'completed');
@@ -757,12 +815,7 @@ function renderStats(g) {
       <div><small>Unplanned</small><b class="unp-txt">${money(fs.unplannedTotal)}</b></div>
     </div>
   </section>
-  ${sectionH('🏅', 'Achievements', `<span class="chip">${g.badges.filter((b) => b.unlocked).length}/${g.badges.length}</span>`)}
-  <section class="badges">${g.badges.map((b, k) => `
-    <button class="badge ${b.unlocked ? 'on' : ''}" data-act="badge" data-id="${b.id}" style="--k:${k}" aria-label="${esc(b.name)}: ${esc(b.desc)}${b.unlocked ? '' : ' (locked)'}">
-      <span class="medal"><span class="medal-ico">${b.icon}</span>${b.unlocked ? '' : '<span class="medal-lock" aria-hidden="true">🔒</span>'}</span>
-      <b>${b.name}</b><small>${b.desc}</small></button>`).join('')}
-  </section>
+  ${renderAchievements(g)}
   ${sectionH('🗂️', 'All sprints')}
   <section class="card table-card">
     <table><thead><tr><th>Sprint</th><th>Budget</th><th>Spent</th><th>Saved</th></tr></thead>
@@ -902,7 +955,7 @@ function confirmSheet({ title, message, ok = 'Confirm', danger = false }) {
 }
 
 const TOAST_ICONS = { success: '✅', warn: '⚠️', danger: '🚨', gold: '✨', unp: '🎲', info: '💬' };
-function toast(html, { type = 'info', action, onAction, duration = 2800 } = {}) {
+function toast(html, { type = 'info', action, onAction, onClose, duration = 2800 } = {}) {
   // A leading emoji becomes the toast's icon tile; otherwise the type's default icon is used.
   const leading = LEAD_EMOJI.exec(html)?.[0];
   const ico = leading || TOAST_ICONS[type] || TOAST_ICONS.info;
@@ -917,6 +970,7 @@ function toast(html, { type = 'info', action, onAction, duration = 2800 } = {}) 
   const remove = () => {
     if (gone) return;
     gone = true; clearTimeout(timer);
+    onClose?.();
     el.style.transform = ''; el.classList.remove('show', 'dragging');
     setTimeout(() => el.remove(), 380);
   };
@@ -1198,7 +1252,7 @@ function planUnplanned(key) {
   const s = viewSprint();
   const amount = Math.ceil(h.avg);
   if (existing) {
-    if (existing.archived) { existing.archived = false; DB.put('categories', existing); dirty(); }
+    if (existing.archived) { existing.archived = false; DB.put('categories', existing); persistSharedCatalog(); dirty(); }
     toast(`Pre-filled ${esc(existing.emoji)} ${esc(existing.name)} with its average ${money(amount)} — adjust and save`);
     return sprintSheet(s, { prefill: { [existing.id]: amount } });
   }
@@ -1211,7 +1265,7 @@ function sprintSheet(sprint = null, { template = null, prefill = {}, cloud = isS
   if (cloud && (!shared?.checked || !hasProfile() || shared.hasNewSprint)) {
     return toast('Sync and view the current shared sprint before making changes', { type: 'warn' });
   }
-  if (cloud && !editing && !shared.canStartNew()) {
+  if (cloud && !editing && shared && !shared.canStartNew()) {
     return toast('The shared sprint is still running. End or close it before starting another one.', { type: 'warn', duration: 5000 });
   }
   const latest = cloud ? shared.active?.sprint : sprintsAsc().filter((s) => !isShared(s.id)).at(-1);
@@ -1384,10 +1438,16 @@ async function saveDefaults(allocations) {
   await DB.putMany('categories', local);
   const defaults = new Map(local.map((c) => [c.id, c.defaultAmount]));
   state.categories.forEach((c) => { if (defaults.has(c.id)) c.defaultAmount = defaults.get(c.id); });
+  await persistSharedCatalog();
 }
 
 async function saveSharedSprint(sprint) {
   return sharedAction(async () => {
+    if (!shared?.checked) {
+      await shared.connect(emulator());
+      await shared.refresh();
+      addSharedToState();
+    }
     if (!shared?.checked || shared.hasNewSprint) throw new Error('Sync and open the current shared sprint first.');
     if (sprint.id !== shared.cached?.sprint.id && !shared.canStartNew()) {
       throw new Error('The shared sprint is still running. End or close it before starting another one.');
@@ -1397,7 +1457,7 @@ async function saveSharedSprint(sprint) {
     if (isShared(sprint.id)) {
       shared.active.expenses.forEach((e) => { if (e.categoryId) referenced.add(e.categoryId); });
     }
-    const categories = mergeCategories(state.categories, shared.cached?.categories).filter((c) => !c.archived || referenced.has(c.id));
+    const categories = mergeCategories(state.categories, shared.catalog || shared.cached?.categories).filter((c) => !c.archived || referenced.has(c.id));
     const { current, previous } = await shared.client.saveSprint({ sprint, categories, currency: state.settings.currency }, shared.cached?.sprint.id ?? null);
     shared.remote = current;
     if (shared.hasNewSprint) await shared.viewNew(previous);
@@ -1474,9 +1534,11 @@ async function endSprint(id) {
   }
   Object.assign(s, rec);
   state.viewId = id; state.tab = 'home';
-  dirty(); render();
+  dirty();
+  const progressSaved = render();
   scrollTo(0, 0);
   try {
+    await progressSaved;
     await checkCompletedSprints(id);
   } catch (err) {
     toast(`Sprint ended, but the celebration couldn't load: ${esc(err.message || err)}`, { type: 'warn' });
@@ -1656,6 +1718,7 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
         const rec = { ...(cat || { id: uid(), order: state.categories.length, archived: false }), name, emoji: icon, color, defaultAmount: num($('#c-def', el).value) };
         await DB.put('categories', rec);
         if (cat) Object.assign(cat, rec); else state.categories.push(rec);
+        await persistSharedCatalog();
         dirty(); close(); render({ animate: false });
         toast(editing ? 'Item saved' : `${esc(icon)} ${esc(name)} added`, { type: 'success' });
         onSaved?.(cat || rec);
@@ -1663,13 +1726,15 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
       $('#c-arch', el)?.addEventListener('click', async () => {
         cat.archived = !cat.archived;
         await DB.put('categories', cat);
+        await persistSharedCatalog();
         dirty(); close(); render({ animate: false });
         toast(cat.archived ? 'Item archived' : 'Item restored');
       });
       $('#c-del', el)?.addEventListener('click', async () => {
         if (!(await confirmSheet({ title: 'Delete item?', message: `“${esc(cat.name)}” will be removed from your global list.`, ok: 'Delete', danger: true }))) return;
-        await DB.del('categories', cat.id);
-        state.categories = state.categories.filter((c) => c.id !== cat.id);
+        cat.archived = true;
+        await DB.put('categories', cat);
+        await persistSharedCatalog();
         dirty(); close(); render({ animate: false }); toast('Item deleted');
       });
     },
@@ -1729,7 +1794,7 @@ function firebaseSheet() {
   const current = shared?.remote;
   const history = Object.entries(current?.archives || {}).sort((a, b) => b[1].expiresAt - a[1].expiresAt);
   openSheet({
-    title: 'Shared sprint · Firebase',
+    title: 'Firebase connection',
     body: `
       <p class="muted small">Paste your Firebase web app configuration as JSON. It stays in this browser and is not included in backups. Do not paste a service-account key.</p>
       ${!hasProfile() ? '<p class="muted small">First, save your name and choose a profile emoji in Settings.</p>' : ''}
@@ -1739,12 +1804,8 @@ function firebaseSheet() {
       ${device ? `<label class="field"><span>Device ID · send to the project owner for approval</span><input readonly value="${esc(device)}"></label>` : ''}
       ${sharedError ? `<p class="small amber">${esc(sharedError)}</p>` : ''}
       <div class="menu">
-        <button id="fb-sync"><span>↻</span>Sync now</button>
         ${shared.pending.length ? '<button id="fb-recover"><span>💾</span>Keep queued edits in a local copy</button>' : ''}
         ${shared.hasNewSprint ? '<button id="fb-view"><span>📥</span>View new shared sprint</button>' : ''}
-        ${shared.checked && !shared.hasNewSprint
-          ? `<button id="fb-new" ${shared.canStartNew() ? '' : 'disabled'}><span>🚀</span>${shared.canStartNew() ? 'Start a shared sprint (owner)' : 'Current shared sprint is running'}</button>`
-          : ''}
         ${shared.active ? '<button id="fb-current"><span>🏠</span>Open current shared sprint</button>' : ''}
         <button class="danger" id="fb-off"><span>×</span>Disconnect from Firebase</button>
       </div>
@@ -1764,22 +1825,12 @@ function firebaseSheet() {
           location.reload();
         } catch (err) { toast(errorText(err), { type: 'warn', duration: 5000 }); }
       };
-      $('#fb-sync', el)?.addEventListener('click', async () => {
-        close();
-        if (!(await refreshShared())) { firebaseSheet(); return; }
-        if (shared.pending.length && !shared.hasNewSprint) await sharedAction(() => shared.flush());
-        firebaseSheet();
-      });
       $('#fb-view', el)?.addEventListener('click', () => { close(); showNewShared(); });
       $('#fb-recover', el)?.addEventListener('click', async () => {
         if (!(await confirmSheet({ title: 'Stop syncing queued edits?', message: 'Save the sprint with your queued edits as a local copy and clear the upload queue.', ok: 'Keep local copy' }))) return;
         close();
         const ok = await sharedAction(async () => { await shared.keepPendingLocally(); await load(); });
         if (ok) toast('Recovered sprint saved on this device', { type: 'success' });
-      });
-      $('#fb-new', el)?.addEventListener('click', () => {
-        if (!shared.canStartNew()) return toast('End or close the current shared sprint before starting another.', { type: 'warn' });
-        close(); sprintSheet(null, { cloud: true });
       });
       $('#fb-current', el)?.addEventListener('click', () => {
         if (shared.active.currency !== state.settings.currency) return toast(`Set currency to ${esc(shared.active.currency)} before opening this sprint`, { type: 'warn' });
@@ -1835,7 +1886,7 @@ async function settingsSheet() {
       <label class="field"><span>Currency</span><select id="st-cur">${CURRENCIES.map((c) => `<option ${c === state.settings.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       <label class="check"><input type="checkbox" id="st-sound" ${state.settings.sound !== false ? 'checked' : ''}><span>🔊 Sound effects</span></label>
       <div class="sheet-actions"><button class="btn primary grow" id="st-save">Save</button></div>
-      <button class="btn ghost block" id="st-cloud">Shared sprint · Firebase${shared ? ' (configured)' : ''}</button>
+      <button class="btn ghost block" id="st-firebase">Firebase connection${shared ? ' (configured)' : ''}</button>
       <span class="lbl">Your data</span>
       <div class="card info-card">
         <p class="small">💾 Stored on this device in IndexedDB${persisted ? ' · <span class="pos">protected from auto-cleanup</span>' : ''}${est ? ` · ${(est.usage / 1024).toFixed(0)} KB used` : ''}.</p>
@@ -1853,7 +1904,7 @@ async function settingsSheet() {
       </div>
       <p class="muted small center">SprintSaver v${esc(version)} · works offline</p>`,
     onMount: (el, close) => {
-      $('#st-cloud', el).onclick = () => { close(); firebaseSheet(); };
+      $('#st-firebase', el).onclick = () => { close(); firebaseSheet(); };
       $('#st-save', el).onclick = async () => {
         const settings = { ...state.settings, name: $('#st-name', el).value.trim(), emoji: $('#st-emoji', el).value, currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
         if (shared && (!settings.name || !parseEmoji(settings.emoji))) return toast('Shared mode requires a name and emoji', { type: 'warn' });
@@ -1889,24 +1940,24 @@ async function settingsSheet() {
           if (!(await confirmSheet({ title: 'Replace all data?', message: `Import ${data.sprints?.length || 0} sprints and ${data.expenses?.length || 0} expenses. Current data on this device will be replaced.`, ok: 'Import', danger: true }))) return;
           await DB.importAll(data);
           await load();
-          const g = game();
-          state.seenBadges = g.badges.filter((b) => b.unlocked).map((b) => b.id); state.lastLevel = g.level;
-          await DB.setMeta('badges', state.seenBadges); await DB.setMeta('level', state.lastLevel);
-          state.viewId = null; close(); render(); toast('Backup restored ✨', { type: 'success' });
+          state.viewId = null; close();
+          await render({ celebrate: false });
+          toast('Backup restored ✨', { type: 'success' });
         } catch (err) { toast(`Import failed: ${esc(err.message)}`, { type: 'danger', duration: 4500 }); }
       };
       $('#st-update', el).onclick = async () => {
         const reg = await navigator.serviceWorker?.getRegistration();
         if (!reg) return toast('Updates are available once installed from the web', { type: 'warn' });
         await reg.update().catch(() => {});
-        if (reg.waiting || reg.installing) toast('Update found — downloading…');
-        else toast("You're on the latest version ✓", { type: 'success' });
+        if (reg.waiting) showUpdate(reg.waiting);
+        else if (!reg.installing && !updateWorker) toast("You're on the latest version ✓", { type: 'success' });
       };
       $('#st-wipe', el).onclick = async () => {
         if (!(await confirmSheet({ title: 'Erase everything?', message: 'All sprints, expenses and items on this device will be deleted. Export a backup first if unsure.', ok: 'Erase', danger: true }))) return;
         if (sharedBusy || shared?.pending.length) return toast('Finish syncing queued changes before erasing this device', { type: 'warn' });
         await DB.clearAll();
         localStorage.removeItem(FIREBASE_CONFIG);
+        shared?.unsubscribeNotifications();
         shared = null;
         await load();
         state.viewId = null; state.seenBadges = []; state.lastLevel = 1;
@@ -1920,12 +1971,21 @@ async function settingsSheet() {
 let splashDone;
 const splashGone = new Promise((resolve) => { splashDone = resolve; });
 
-async function checkAchievements(g) {
+async function checkAchievements(g, celebrate) {
   const unlocked = g.badges.filter((b) => b.unlocked);
-  const fresh = unlocked.filter((b) => !state.seenBadges.includes(b.id));
-  const levelUp = g.level > state.lastLevel;
-  if (fresh.length) { state.seenBadges = unlocked.map((b) => b.id); DB.setMeta('badges', state.seenBadges); }
-  if (levelUp) { state.lastLevel = g.level; DB.setMeta('level', g.level); }
+  if (g.level <= state.lastLevel && unlocked.every((b) => state.seenBadges.includes(b.id))) return;
+  let record;
+  try {
+    record = await DB.recordGameProgress(unlocked.map((b) => b.id), g.level);
+  } catch (err) {
+    toast(`Could not save achievement progress: ${errorText(err)}`, { type: 'warn', duration: 4500 });
+    return;
+  }
+  state.seenBadges = record.badges;
+  state.lastLevel = record.level;
+  if (!celebrate) return;
+  const fresh = unlocked.filter((b) => record.fresh.includes(b.id));
+  const levelUp = record.levelUp;
   if (!fresh.length && !levelUp) return;
   await splashGone;
   if (levelUp) {
@@ -1939,11 +1999,14 @@ async function checkAchievements(g) {
   }
   if (fresh.length) {
     const one = fresh.length === 1;
+    const bonus = badgeXp(sum(fresh, (b) => b.xp));
+    const summary = one ? fresh[0].desc
+      : fresh.slice(0, 3).map((b) => b.name).join(' · ') + (fresh.length > 3 ? ` · and ${fresh.length - 3} more` : '');
     spotlight({
-      kind: 'badge', eyebrow: one ? 'NEW BADGE!' : 'NEW BADGES!', label: `Badge unlocked: ${fresh.map((b) => b.name).join(', ')}`,
+      kind: 'badge', eyebrow: one ? 'NEW BADGE!' : 'NEW BADGES!', label: `Unlocked ${one ? fresh[0].name : `${fresh.length} badges`}. ${bonus}`,
       art: fresh.slice(0, 3).map((b) => `<span class="medal xl"><span class="medal-ico">${b.icon}</span></span>`).join(''),
       title: one ? esc(fresh[0].name) : `${fresh.length} badges unlocked`,
-      sub: one ? esc(fresh[0].desc) : esc(fresh.map((b) => b.name).join(' · ')),
+      sub: `<b class="badge-xp">${bonus}</b><br>${esc(summary)}`,
       onShow: () => { sfx('badge'); haptic([15, 30, 15]); confetti({ count: 120, y: 0.4 }); },
     });
   }
@@ -1999,7 +2062,8 @@ function badgeSheet(id) {
         <span class="medal xl"><span class="medal-ico">${b.icon}</span>${b.unlocked ? '' : '<span class="medal-lock" aria-hidden="true">🔒</span>'}</span>
         <h2>${esc(b.name)}</h2>
         <p class="muted">${esc(b.desc)}</p>
-        <span class="chip ${b.unlocked ? 'status-active' : ''}">${b.unlocked ? 'Earned' : 'Not yet — keep going!'}</span>
+        <p class="badge-xp">${badgeXp(b.xp)} ${b.unlocked ? 'earned' : 'reward'}</p>
+        <span class="chip ${b.unlocked ? 'status-active' : ''}">${b.unlocked ? 'Earned' : `Progress: ${badgeProgress(b)}`}</span>
       </div>`,
   });
   if (b.unlocked) { sfx('badge'); haptic(12); } else sfx('tab');
@@ -2013,10 +2077,10 @@ const actions = {
   'add-unplanned': () => { sfx('pop'); expenseSheet({ unplanned: true }); },
   'unp-group': (d) => unplannedGroupSheet(d.key),
   'plan-unp': (d) => planUnplanned(d.key),
-  'new-sprint': () => sprintSheet(),
+  'new-sprint': () => sprintSheet(null, { cloud: !!shared }),
   'edit-sprint': (d) => sprintSheet(sprintById(d.id)),
   'end-sprint': (d) => endSprint(d.id),
-  'dup-sprint': (d) => sprintSheet(null, { template: sprintById(d.id) }),
+  'dup-sprint': (d) => sprintSheet(null, { template: sprintById(d.id), cloud: !!shared }),
   'sprint-menu': (d) => sprintMenu(d.id),
   'switch-sprint': () => switchSprintSheet(),
   'new-cat': () => categorySheet(),
@@ -2053,13 +2117,31 @@ document.addEventListener('keydown', (e) => {
 addEventListener('resize', () => moveTabGlow(true));
 const topbar = $('.topbar');
 addEventListener('scroll', () => topbar.classList.toggle('scrolled', scrollY > 8), { passive: true });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { dirty(); render({ animate: false }); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    dirty();
+    if (shared?.client && hasProfile() && navigator.onLine) void refreshShared();
+    render({ animate: false });
+  }
+});
 
 /* ------------------------------ service worker ------------------------------- */
+let updateWorker = null;
+let updateToastRemove = null;
+let updateStarted = false;
+
 function showUpdate(worker) {
-  toast('✨ A new version of SprintSaver is ready', {
+  if (!worker || updateWorker === worker || updateStarted) return;
+  updateWorker = worker;
+  updateToastRemove = toast('✨ A new version of SprintSaver is ready', {
     type: 'gold', action: 'Update', duration: 0,
-    onAction: () => { toast('Updating… your data stays safe 🔒'); worker.postMessage({ type: 'SKIP_WAITING' }); },
+    onAction: () => {
+      if (updateStarted) return;
+      updateStarted = true;
+      updateToastRemove?.();
+      toast('Updating… your data stays safe 🔒', { type: 'success', duration: 2200 });
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    },
   });
 }
 
@@ -2119,7 +2201,7 @@ function hideSplash() {
   }
   // Keep the splash up briefly so the logo animation reads, then reveal the app as it animates in.
   if (!reduceMotion()) await new Promise((r) => setTimeout(r, Math.max(0, 700 - performance.now())));
-  render();
+  const progressSaved = render();
   hideSplash();
   registerSW();
   navigator.storage?.persist?.().catch(() => {});
@@ -2128,11 +2210,11 @@ function hideSplash() {
   if (shared && hasProfile()) {
     void refreshShared();
     addEventListener('online', () => {
-      if (!shared?.pending.length) return;
-      if (!shared.checked) void refreshShared();
-      else scheduleSync();
+      void refreshShared();
+      if (shared.pending.length) scheduleSync();
     });
   }
+  await progressSaved;
   await checkCompletedSprints();
   const params = new URLSearchParams(location.search);
   if (params.get('action') === 'add') {

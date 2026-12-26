@@ -65,6 +65,10 @@
 
   <div id="sheet-root"></div>
   <div id="toast-root" aria-live="polite"></div>
+  <div id="sync-indicator" role="status" aria-live="assertive" aria-hidden="true">
+    <span class="sync-spinner" aria-hidden="true"></span>
+    <span id="sync-label">Syncing with Firebase…</span>
+  </div>
   <canvas id="confetti" aria-hidden="true"></canvas>
 
   <noscript><p class="noscript">SprintSaver needs JavaScript to run.</p></noscript>

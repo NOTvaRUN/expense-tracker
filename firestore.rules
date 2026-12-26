@@ -14,6 +14,13 @@ service cloud.firestore {
     function archived(id) {
       return /databases/$(database)/documents/sprintArchives/$(id);
     }
+    function validCatalog() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['items', 'updatedAt', 'updatedBy'])
+        && data.items is list
+        && data.items.size() <= 200
+        && data.updatedBy is string;
+    }
     function validCurrent() {
       let data = request.resource.data;
       return data.keys().hasOnly(['sprint', 'categories', 'owners', 'currency', 'archives', 'writeSprintId', 'writeStart', 'writeEnd'])
@@ -60,6 +67,11 @@ service cloud.firestore {
       allow create: if owner() && validCurrent() && request.resource.data.owners.size() == 0
         && request.resource.data.archives.size() == 0;
       allow update: if member() && validCurrent() && (ownExpenses() || (owner() && ownerUpdate()));
+    }
+    match /sharedCatalog/items {
+      allow read: if member();
+      allow create, update: if member() && validCatalog();
+      allow delete: if owner();
     }
     match /sprintArchives/{id} {
       function expired() { return request.time >= resource.data.archivedAt + duration.value(30, 'd'); }

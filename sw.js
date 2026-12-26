@@ -4,7 +4,7 @@
  * installs the new version in the background and the app shows an "Update" banner.
  * User data lives in IndexedDB, which is never touched by cache updates.
  */
-const VERSION = '2.3.3';
+const VERSION = '2.3.13';
 const CACHE = `sprintsaver-${VERSION}`;
 
 const ASSETS = [
@@ -17,6 +17,7 @@ const ASSETS = [
   './js/firebase-sync.js',
   './js/shared-store.js',
   './js/sprint-data.js',
+  './js/game.js',
   './js/charts.js',
   './js/fx.js',
   './fonts/fredoka-latin.woff2',
