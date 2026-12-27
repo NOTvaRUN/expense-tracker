@@ -192,7 +192,11 @@ async function refreshShared() {
         action: 'Cancel',
         duration: 8000,
         onAction: () => { cancelled = true; },
-        onClose: () => { if (!cancelled) setTimeout(() => refreshCatalog(true), 300); },
+        onClose: () => {
+          if (!cancelled) setTimeout(() => {
+            if (shared) void sharedAction(() => refreshCatalog(true), { refreshView: false });
+          }, 300);
+        },
       });
     });
     await shared.refresh();
@@ -2022,11 +2026,9 @@ async function settingsSheet() {
       </div>
       <label class="btn ghost file-btn">Import shared sprint history<input type="file" id="st-history" accept="application/json,.json" hidden></label>
       <button type="button" class="btn danger-ghost block" id="st-clear-sprint">Clear current sprint</button>
+      <button type="button" class="btn danger-ghost block" id="st-wipe">Clear local data (IndexedDB)</button>
       <span class="lbl">App</span>
-      <div class="two">
-        <button class="btn ghost" id="st-update">🔄 Check for update</button>
-        <button class="btn danger-ghost" id="st-wipe">Erase all data</button>
-      </div>
+      <button class="btn ghost block" id="st-update">🔄 Check for update</button>
       <p class="muted small center">SprintSaver v${esc(version)} · works offline</p>`,
     onMount: (el, close) => {
       const emojiInput = $('#st-emoji', el), libraryButton = $('#st-emoji-library', el);
@@ -2098,15 +2100,20 @@ async function settingsSheet() {
         else if (!reg.installing && !updateWorker) toast("You're on the latest version ✓", { type: 'success' });
       };
       $('#st-wipe', el).onclick = async () => {
-        if (!(await confirmSheet({ title: 'Erase everything?', message: 'All sprints, expenses and items on this device will be deleted. Export a backup first if unsure.', ok: 'Erase', danger: true }))) return;
-        if (sharedBusy || shared?.pending.length) return toast('Finish syncing queued changes before erasing this device', { type: 'warn' });
-        await DB.clearAll();
-        localStorage.removeItem(FIREBASE_CONFIG);
-        shared?.unsubscribeNotifications();
-        shared = null;
-        await load();
-        state.viewId = null; state.seenBadges = []; state.lastLevel = 1;
-        close(); render(); toast('All data erased');
+        if (!(await confirmSheet({
+          title: 'Clear all local data?',
+          message: 'This permanently deletes your local sprints, expenses, items, settings, and unsynced changes. It disconnects this device without deleting anything from Firebase. Export a backup first if needed.',
+          ok: 'Clear local data',
+          danger: true,
+        }))) return;
+        if (sharedBusy) return toast('Wait for the current sync to finish', { type: 'warn' });
+        const ok = await sharedAction(async () => {
+          await DB.clearAll();
+          localStorage.removeItem(FIREBASE_CONFIG);
+          shared?.unsubscribeNotifications();
+          shared = null;
+        }, { refreshView: false });
+        if (ok) location.reload();
       };
     },
   });

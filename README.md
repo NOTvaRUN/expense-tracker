@@ -19,6 +19,7 @@ A gamified, offline-first budget tracker built as an installable PWA, using only
 - **Sound effects**: tiny chiptune sounds synthesised in the browser (no audio files). Turn them off in **Settings → Sound effects**.
 - **Accessibility**: honours the system *Reduce motion* setting, which turns off the decorative animations and shows final values immediately.
 - **Storage**: data is kept in IndexedDB, and the app asks the browser to keep it from being cleared automatically. You can export and import JSON backups.
+- **Reset this device**: use **Settings → Your data → Clear local data (IndexedDB)** to erase local data, including unsynced edits. This disconnects the app from Firebase on this device without deleting cloud data. Export a backup first if needed; backups do not include unsynced shared edits.
 - **Offline use**: the personal app is fully cached by a service worker (the font is bundled too). The optional Firebase connection loads Google's SDK when used.
 
 ## Optional shared sprints on Firebase
