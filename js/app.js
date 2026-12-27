@@ -435,9 +435,11 @@ function render({ animate = true, dir = 0, celebrate = true } = {}) {
   renderHeader(g);
   const sharedNotice = state.tab === 'home' && shared?.hasNewSprint
     ? `<section class="card row"><span>New shared sprint: <b>${esc(shared.remote.sprint.name)}</b></span><button class="mini" data-act="view-shared">View</button></section>` : '';
-  const queueNotice = state.tab === 'home' && shared?.pending.length
+  const missingNotice = state.tab === 'home' && shared?.hasMissingSprint
+    ? '<section class="card row"><span class="small">This sprint no longer exists in Firebase.</span><button class="mini" data-act="firebase">Manage</button></section>' : '';
+  const queueNotice = state.tab === 'home' && shared?.pending.length && !shared.hasMissingSprint
     ? `<section class="card row"><span class="small">${shared.pending.length} shared change(s) saved locally; syncing automatically.</span></section>` : '';
-  view.innerHTML = sharedNotice + queueNotice + { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
+  view.innerHTML = sharedNotice + missingNotice + queueNotice + { home: renderHome, stats: renderStats, sprints: renderSprints, items: renderItems }[state.tab](g);
   [...view.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 10)));
   view.style.setProperty('--dir', dir);
   // Quiet re-renders (after logging/editing) skip the entrance stagger so feedback effects stand out.
@@ -1449,6 +1451,7 @@ async function saveSharedSprint(sprint) {
       addSharedToState();
     }
     if (!shared?.checked || shared.hasNewSprint) throw new Error('Sync and open the current shared sprint first.');
+    if (shared.hasMissingSprint) throw new Error('Remove the missing sprint in Firebase connection settings before saving a shared sprint.');
     if (sprint.id !== shared.cached?.sprint.id && !shared.canStartNew()) {
       throw new Error('The shared sprint is still running. End or close it before starting another one.');
     }
@@ -1804,7 +1807,8 @@ function firebaseSheet() {
       ${device ? `<label class="field"><span>Device ID · send to the project owner for approval</span><input readonly value="${esc(device)}"></label>` : ''}
       ${sharedError ? `<p class="small amber">${esc(sharedError)}</p>` : ''}
       <div class="menu">
-        ${shared.pending.length ? '<button id="fb-recover"><span>💾</span>Keep queued edits in a local copy</button>' : ''}
+        ${shared.hasMissingSprint ? '<button id="fb-remove" class="danger"><span>×</span>Remove missing sprint from this device</button>' : ''}
+        ${shared.pending.length && !shared.hasMissingSprint ? '<button id="fb-recover"><span>💾</span>Keep queued edits in a local copy</button>' : ''}
         ${shared.hasNewSprint ? '<button id="fb-view"><span>📥</span>View new shared sprint</button>' : ''}
         ${shared.active ? '<button id="fb-current"><span>🏠</span>Open current shared sprint</button>' : ''}
         <button class="danger" id="fb-off"><span>×</span>Disconnect from Firebase</button>
@@ -1826,6 +1830,19 @@ function firebaseSheet() {
         } catch (err) { toast(errorText(err), { type: 'warn', duration: 5000 }); }
       };
       $('#fb-view', el)?.addEventListener('click', () => { close(); showNewShared(); });
+      $('#fb-remove', el)?.addEventListener('click', async () => {
+        if (!(await confirmSheet({
+          title: 'Remove missing sprint?',
+          message: shared.pending.length
+            ? 'The shared sprint will be removed from this device. Your queued edits will be saved in a separate local copy.'
+            : 'The cached sprint will be removed from this device. Firebase will not be changed.',
+          ok: 'Remove sprint',
+          danger: true,
+        }))) return;
+        close();
+        const ok = await sharedAction(async () => { await shared.removeMissingSprint(); await load(); });
+        if (ok) toast('Missing sprint removed from this device', { type: 'success' });
+      });
       $('#fb-recover', el)?.addEventListener('click', async () => {
         if (!(await confirmSheet({ title: 'Stop syncing queued edits?', message: 'Save the sprint with your queued edits as a local copy and clear the upload queue.', ok: 'Keep local copy' }))) return;
         close();
@@ -1838,8 +1855,19 @@ function firebaseSheet() {
       });
       $('#fb-off', el)?.addEventListener('click', async () => {
         try {
-          if (sharedBusy || shared.pending.length) throw new Error('Finish syncing queued changes before disconnecting.');
-          if (!(await confirmSheet({ title: 'Disconnect on this device?', message: 'Your local history stays on this device. Shared data will not be changed.', ok: 'Disconnect' }))) return;
+          if (sharedBusy) throw new Error('Wait for the current sync to finish.');
+          if (!(await confirmSheet({
+            title: 'Disconnect on this device?',
+            message: shared.pending.length
+              ? 'Your queued sprint edits will be saved in a local copy before disconnecting. Shared data will not be changed.'
+              : 'Your local history stays on this device. Shared data will not be changed.',
+            ok: 'Disconnect',
+          }))) return;
+          if (sharedBusy) throw new Error('Wait for the current sync to finish.');
+          if (shared.hasMissingSprint || shared.pending.length) {
+            const ok = await sharedAction(() => shared.hasMissingSprint ? shared.removeMissingSprint() : shared.keepPendingLocally(), { refreshView: false });
+            if (!ok) return;
+          }
           localStorage.removeItem(FIREBASE_CONFIG);
           location.reload();
         } catch (err) { toast(errorText(err), { type: 'warn' }); }

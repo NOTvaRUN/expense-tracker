@@ -57,6 +57,47 @@ test('a failed upload stays on the device; retry coalesces edits to one write', 
   assert.equal(rows.size, 1);
 });
 
+test('a missing Firebase sprint can be removed without losing queued expenses', async (t) => {
+  const { rows, history } = storage(t, fixture());
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 30));
+  store.client = { load: async () => null, saveExpenses: t.mock.fn() };
+  await store.refresh();
+  assert.equal(store.hasMissingSprint, true);
+  await assert.rejects(store.queue('one', 'expense-1', expense('one', 40)), /no longer exists/);
+  await store.removeMissingSprint();
+
+  const reopened = new SharedStore(project);
+  await reopened.loadLocal();
+  assert.equal(reopened.active, null);
+  assert.equal(reopened.pending.length, 0);
+  assert.equal(rows.size, 0);
+  assert.equal(history.length, 1);
+  assert.notEqual(history[0].sprint.id, 'one');
+  assert.equal(history[0].expenses[0].amount, 30);
+  assert.equal(history[0].expenses[0].sprintId, history[0].sprint.id);
+  assert.equal(store.client.saveExpenses.mock.callCount(), 0);
+});
+
+test('a failed Firebase read does not authorize removal of the cached sprint', async (t) => {
+  const { rows, history } = storage(t, fixture());
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  store.client = { load: async () => { throw new Error('Offline'); } };
+  await assert.rejects(store.refresh(), /Offline/);
+  await assert.rejects(store.removeMissingSprint(), /Sync to confirm/);
+  assert.equal(rows.size, 1);
+  assert.equal(store.active.sprint.id, 'one');
+
+  store.client.load = async () => null;
+  await store.refresh();
+  await store.removeMissingSprint();
+  assert.equal(store.active, null);
+  assert.equal(rows.size, 0);
+  assert.equal(history.length, 0);
+});
+
 test('viewing a new sprint keeps the final archive and recovers unsynced edits separately', async (t) => {
   const old = fixture();
   const { history } = storage(t, old);
@@ -108,6 +149,8 @@ test('catalog notifications subscribe independently of sprint notifications and 
 
 test('the shared item catalog is queued separately and flushes once', async (t) => {
   storage(t, fixture());
+  let stamp = Date.now();
+  t.mock.method(Date, 'now', () => stamp++);
   const store = new SharedStore(project);
   await store.loadLocal();
   const sent = [];
@@ -122,11 +165,15 @@ test('the shared item catalog is queued separately and flushes once', async (t) 
   await store.queueCatalog([
     { id: 'food', name: 'Food', emoji: '🍔', color: '#ff0000', defaultAmount: 750, order: 0, archived: false },
   ]);
-  assert.equal(store.pendingCatalog.length, 2);
-  await store.flushCatalog();
+  const reopened = new SharedStore(project);
+  await reopened.loadLocal();
+  reopened.client = store.client;
+  assert.equal(reopened.pending.length, 0);
+  assert.equal(reopened.pendingCatalog.length, 2);
+  await reopened.flushCatalog();
   assert.equal(sent.length, 1);
   assert.equal(sent[0][0].defaultAmount, 750);
-  assert.equal(store.pendingCatalog.length, 0);
+  assert.equal(reopened.pendingCatalog.length, 0);
 });
 
 test('a running sprint blocks replacement; closed and naturally expired sprints allow it', async (t) => {

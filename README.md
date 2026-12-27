@@ -39,6 +39,8 @@ When an owner starts a new shared sprint, the old one is archived atomically. Ot
 
 The cloud owner cannot replace a running sprint. Open-ended sprints must be ended manually, and fixed-date sprints cannot be replaced until their end date is in the past. Editing the current sprint remains allowed. The app disables the **Start shared sprint** action, and Firestore also rejects a replacement transaction without an eligible closed sprint, preventing stale-phone or two-owner races.
 
+If the current sprint is deleted directly in Firestore, reopen the app online so it can confirm the deletion. Use **Settings → Firebase connection → Remove missing sprint from this device** to clear the cached sprint without disconnecting. Any queued expense edits are kept in a separate local copy. You can also disconnect with queued edits; the app saves them locally before disconnecting, without writing to Firebase.
+
 To share a saved sprint, use **Sprints → sprint menu → Share sprint history** and select WhatsApp. If file sharing isn't supported, the app downloads a JSON file to attach manually. The recipient saves that file and chooses **Settings → Import shared sprint history**. This adds one sprint, not a full replacement. The file includes amounts, dates, notes, and the authors' chosen names/emojis; send it only to intended recipients.
 
 ## Deploy to GitHub Pages
@@ -85,5 +87,3 @@ js/fx.js              Confetti, odometer numbers, XP orbs, level-up overlays, so
 fonts/                Fredoka font (SIL Open Font License, see fonts/OFL.txt)
 icons/                App icons (PNG and maskable, plus SVG)
 ```
-
-npx firebase-tools deploy --only firestore --project YOUR_PROJECT_ID

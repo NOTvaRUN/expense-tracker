@@ -18,7 +18,7 @@ export class SharedStore {
     const rows = await DB.all('sync');
     this.cached = rows.find((row) => row.key === this.cacheKey)?.data ?? null;
     this.device = rows.find((row) => row.key === this.cacheKey)?.device ?? null;
-    this.pending = rows.filter((row) => row.project === this.config.projectId)
+    this.pending = rows.filter((row) => row.project === this.config.projectId && row.key.startsWith('expense:'))
       .sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
     const catalogRow = rows.find((row) => row.key === `catalog:${this.config.projectId}`);
     this.catalog = catalogRow?.data ?? null;
@@ -56,6 +56,10 @@ export class SharedStore {
     return !!this.remote && this.remote.sprint.id !== this.cached?.sprint.id;
   }
 
+  get hasMissingSprint() {
+    return this.checked && !this.remote && !!this.cached;
+  }
+
   canStartNew() {
     const sprint = this.remote?.sprint ?? this.cached?.sprint;
     if (!sprint) return true;
@@ -72,9 +76,11 @@ export class SharedStore {
   }
 
   async setCache(data, synced = [], history = null) {
-    await DB.commitSync([{ key: this.cacheKey, data, device: this.device }], synced.map((e) => e.key), history);
-    this.cached = data;
     const keys = new Set(synced.map((e) => e.key));
+    const rows = data ? [{ key: this.cacheKey, data, device: this.device }] : [];
+    if (!data) keys.add(this.cacheKey);
+    await DB.commitSync(rows, [...keys], history);
+    this.cached = data;
     this.pending = this.pending.filter((e) => !keys.has(e.key));
   }
 
@@ -111,6 +117,7 @@ export class SharedStore {
   }
 
   async queue(sprintId, id, expense) {
+    if (this.hasMissingSprint) throw new Error('This sprint no longer exists in Firebase. Remove it in Firebase connection settings.');
     if (!this.device || !this.cached || this.cached.sprint.id !== sprintId || this.hasNewSprint) {
       throw new Error('Sync and open the current shared sprint before editing its expenses.');
     }
@@ -170,17 +177,25 @@ export class SharedStore {
 
   async keepPendingLocally() {
     if (!this.pending.length || !this.cached) throw new Error('There are no queued expenses to recover.');
+    await this.setCache(this.cached, [...this.pending], this.recoveredSprint());
+  }
+
+  async removeMissingSprint() {
+    if (!this.hasMissingSprint) throw new Error('Sync to confirm that the sprint no longer exists in Firebase.');
+    await this.setCache(null, [...this.pending], this.pending.length ? this.recoveredSprint() : null);
+  }
+
+  recoveredSprint() {
     const data = this.active;
     const id = crypto.randomUUID();
     const dates = data.expenses.map((e) => e.date).sort();
     const start = dates[0] < data.sprint.start ? dates[0] : data.sprint.start;
     const end = data.sprint.end && dates.at(-1) > data.sprint.end ? dates.at(-1) : data.sprint.end;
-    const copy = {
+    return {
       ...data,
       sprint: { ...data.sprint, id, start, end, name: `${data.sprint.name.slice(0, 18)} (recovered)` },
       expenses: data.expenses.map((e) => ({ ...e, id: crypto.randomUUID(), sprintId: id })),
     };
-    await this.setCache(this.cached, [...this.pending], copy);
   }
 }
 

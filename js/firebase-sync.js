@@ -99,7 +99,7 @@ export async function connectFirebase(config, emulator) {
         return { revision: (before?.revision || 0) + 1, sprintId, actor: user.uid, changedAt: Date.now() };
       });
     },
-    async load() { return read(await fs.getDoc(current)); },
+    async load() { return read(await fs.getDocFromServer(current)); },
     async loadArchive(id) {
       const data = read(await fs.getDoc(archive(id)));
       if (!data) throw new Error('This shared archive is no longer available.');
