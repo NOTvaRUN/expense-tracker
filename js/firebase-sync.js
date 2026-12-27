@@ -2,6 +2,20 @@ import { MAX_SHARED_EXPENSES, RETENTION_MS, validateSprintData } from './sprint-
 
 const SDK = 'https://www.gstatic.com/firebasejs/12.5.0/';
 
+export const catalogNameKey = (name) => name.trim().toLowerCase();
+
+export function mergeCatalogItems(current, changes) {
+  const items = new Map(current.map((item) => [item.id, item]));
+  changes.forEach((item) => items.set(item.id, item));
+  const names = new Set();
+  for (const { name } of items.values()) {
+    const key = catalogNameKey(name);
+    if (names.has(key)) throw new Error(`An item named "${name.trim()}" already exists in Firebase. Use a different name and sync again.`);
+    names.add(key);
+  }
+  return [...items.values()];
+}
+
 export function parseFirebaseConfig(input) {
   let value;
   try { value = JSON.parse(input); } catch { throw new Error('Paste the Firebase web app configuration as JSON, not JavaScript.'); }
@@ -39,12 +53,22 @@ export async function connectFirebase(config, emulator) {
   const changeRef = rtdb.ref(realtime, 'sprintChanges/current');
   const catalogChangeRef = rtdb.ref(realtime, 'catalogChanges/current');
 
+  const readCatalog = (snapshot) => {
+    if (!snapshot.exists()) return null;
+    const { items } = snapshot.data();
+    if (!Array.isArray(items) || items.length > 200 || items.some((item) => typeof item?.name !== 'string')) {
+      throw new Error('Firebase item catalog is invalid.');
+    }
+    return items;
+  };
+
   const read = (snapshot) => {
     if (!snapshot.exists()) return null;
     const { sprint, categories, currency, owners, archives: index = {} } = snapshot.data();
     const archives = Object.fromEntries(Object.entries(index).map(([id, entry]) => [
       id, { name: entry.name, end: entry.end, endedManually: entry.endedManually, expiresAt: entry.archivedAt.toMillis() + RETENTION_MS },
     ]));
+    if (sprint === null) return { sprint, currency, archives };
     const expenses = Object.entries(owners).flatMap(([device, entries]) =>
       Object.values(entries).map((e) => ({ ...e, author: { ...e.author, id: device } })));
     return { ...validateSprintData({ sprint, categories, expenses, currency }), archives };
@@ -52,6 +76,10 @@ export async function connectFirebase(config, emulator) {
 
   return {
     uid: user.uid,
+    async isOwner() {
+      const member = await fs.getDoc(fs.doc(db, 'members', user.uid));
+      return member.data()?.role === 'owner';
+    },
     subscribeChanges(onChange) {
       return rtdb.onValue(changeRef, (snapshot) => {
         onChange(snapshot.exists() ? snapshot.val() : null);
@@ -70,16 +98,12 @@ export async function connectFirebase(config, emulator) {
       }));
     },
     async loadCatalog() {
-      const snapshot = await fs.getDoc(catalog);
-      if (!snapshot.exists()) return null;
-      const data = snapshot.data();
-      if (!Array.isArray(data.items) || data.items.length > 200) throw new Error('Firebase item catalog is invalid.');
-      return data.items;
+      return readCatalog(await fs.getDoc(catalog));
     },
     async saveCatalog(items) {
       const clean = items.map((item, order) => ({
         id: item.id,
-        name: String(item.name || '').slice(0, 40),
+        name: String(item.name || '').trim().slice(0, 40).trimEnd(),
         emoji: String(item.emoji || '').slice(0, 160),
         color: /^#[0-9a-f]{6}$/i.test(item.color) ? item.color : '#777777',
         defaultAmount: Number.isFinite(item.defaultAmount) ? Math.max(0, item.defaultAmount) : 0,
@@ -87,9 +111,15 @@ export async function connectFirebase(config, emulator) {
         archived: item.archived === true,
         updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
       })).filter((item) => /^[a-zA-Z0-9_-]{1,100}$/.test(item.id) && item.name);
-      await fs.setDoc(catalog, { items: clean, updatedAt: fs.serverTimestamp(), updatedBy: user.uid });
+      const saved = await fs.runTransaction(db, async (tx) => {
+        const current = readCatalog(await tx.get(catalog)) ?? [];
+        const items = mergeCatalogItems(current, clean);
+        if (items.length > 200) throw new Error('The Firebase item catalog has reached its 200-item limit.');
+        tx.set(catalog, { items, updatedAt: fs.serverTimestamp(), updatedBy: user.uid });
+        return items;
+      });
       await this.publishCatalogChange();
-      return clean;
+      return saved;
     },
     async publishChange(sprintId) {
       await rtdb.runTransaction(changeRef, (before) => {
@@ -99,10 +129,19 @@ export async function connectFirebase(config, emulator) {
         return { revision: (before?.revision || 0) + 1, sprintId, actor: user.uid, changedAt: Date.now() };
       });
     },
-    async load() { return read(await fs.getDocFromServer(current)); },
+    async publishSprintCleared(id) {
+      await rtdb.runTransaction(changeRef, (before) => {
+        if (before?.sprintId && before.sprintId !== id) return;
+        return { revision: (before?.revision || 0) + 1, sprintId: '', actor: user.uid, changedAt: Date.now() };
+      });
+    },
+    async load() {
+      // Firestore Lite reads directly from the server, not from an offline cache.
+      return read(await fs.getDoc(current));
+    },
     async loadArchive(id) {
       const data = read(await fs.getDoc(archive(id)));
-      if (!data) throw new Error('This shared archive is no longer available.');
+      if (!data?.sprint) throw new Error('This shared archive is no longer available.');
       return data;
     },
     async saveExpenses(sprint, changes) {
@@ -113,7 +152,7 @@ export async function connectFirebase(config, emulator) {
       }
       await fs.updateDoc(current, ...fields);
       const server = read(await fs.getDoc(current));
-      if (!server || server.sprint.id !== sprint.id) throw new Error('Firestore did not confirm the saved expense changes.');
+      if (server?.sprint?.id !== sprint.id) throw new Error('Firestore did not confirm the saved expense changes.');
       await this.publishChange(sprint.id);
       return server;
     },
@@ -122,10 +161,11 @@ export async function connectFirebase(config, emulator) {
       checkSharedCapacity(clean);
       const result = await fs.runTransaction(db, async (tx) => {
         const snapshot = await tx.get(current);
-        const before = read(snapshot);
+        const workspace = read(snapshot);
+        const before = workspace?.sprint ? workspace : null;
         if ((before?.sprint.id ?? null) !== expectedId) throw new Error('The shared sprint changed. Sync before making changes.');
         const { sprint, categories, currency } = clean;
-        if (before && before.currency !== currency) throw new Error('Use the shared workspace currency.');
+        if (workspace && workspace.currency !== currency) throw new Error('Use the shared workspace currency.');
         const same = before?.sprint.id === sprint.id;
         if (same) {
           const expenses = before.expenses;
@@ -138,7 +178,7 @@ export async function connectFirebase(config, emulator) {
           throw new Error('End the previous shared sprint before starting a new one, and choose a later start date.');
         }
         const index = { ...snapshot.data()?.archives };
-        const archives = { ...before?.archives };
+        const archives = { ...workspace?.archives };
         if (before) {
           const { sprint: oldSprint, categories: oldCategories, owners } = snapshot.data();
           tx.set(archive(oldSprint.id), { sprint: oldSprint, categories: oldCategories, owners, currency, archivedAt: fs.serverTimestamp() });
@@ -151,9 +191,18 @@ export async function connectFirebase(config, emulator) {
         return { current: { ...clean, archives }, previous: before };
       });
       const server = read(await fs.getDoc(current));
-      if (!server || server.sprint.id !== clean.sprint.id) throw new Error('Firestore did not confirm the sprint update.');
+      if (server?.sprint?.id !== clean.sprint.id) throw new Error('Firestore did not confirm the sprint update.');
       await this.publishChange(clean.sprint.id);
       return { ...result, current: server };
+    },
+    async clearSprint(expectedId) {
+      await fs.runTransaction(db, async (tx) => {
+        const snapshot = await tx.get(current);
+        const data = snapshot.data();
+        if (!data || data.sprint === null) return;
+        if (data.sprint.id !== expectedId) throw new Error('The shared sprint changed. Sync before clearing it.');
+        tx.set(current, { sprint: null, currency: data.currency, archives: data.archives });
+      });
     },
     async removeExpired(id) {
       await fs.writeBatch(db).delete(archive(id)).update(current, new fs.FieldPath('archives', id), fs.deleteField()).commit();

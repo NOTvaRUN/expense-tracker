@@ -67,15 +67,35 @@ export const DB = {
     tx.objectStore(store).delete(id);
     await completed(tx);
   },
-  async deleteSprint(id) {
+  async deleteSprint(id, projectId) {
     const db = await openDB();
-    const tx = db.transaction(['sprints', 'expenses'], 'readwrite');
+    const stores = ['sprints', 'expenses', 'meta'];
+    if (projectId) stores.push('sync');
+    const tx = db.transaction(stores, 'readwrite');
     tx.objectStore('sprints').delete(id);
     const idx = tx.objectStore('expenses').index('sprintId');
     idx.openKeyCursor(IDBKeyRange.only(id)).onsuccess = (e) => {
       const cur = e.target.result;
       if (cur) { tx.objectStore('expenses').delete(cur.primaryKey); cur.continue(); }
     };
+    const meta = tx.objectStore('meta');
+    const celebrated = meta.get('celebrated');
+    celebrated.onsuccess = () => {
+      const ids = celebrated.result?.value;
+      if (ids?.includes(id)) meta.put({ key: 'celebrated', value: ids.filter((sprintId) => sprintId !== id) });
+    };
+    if (projectId) {
+      tx.objectStore('sync').openCursor().onsuccess = (e) => {
+        const cur = e.target.result;
+        if (!cur) return;
+        const row = cur.value;
+        if ((row.key === `current:${projectId}` && row.data?.sprint?.id === id)
+          || (row.key.startsWith('expense:') && row.project === projectId && row.sprintId === id)) {
+          cur.delete();
+        }
+        cur.continue();
+      };
+    }
     await completed(tx);
   },
   async getMeta(key, fallback) {

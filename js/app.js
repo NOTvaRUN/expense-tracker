@@ -1,7 +1,7 @@
 import { DB } from './db.js';
 import * as Chart from './charts.js';
 import { confetti, coinBurst, countUp, odometer, flyTo, floatText, flash, replay, spotlight, spotlightIdle, sfx, setSound, initFx, reduceMotion } from './fx.js';
-import { parseFirebaseConfig } from './firebase-sync.js';
+import { catalogNameKey, parseFirebaseConfig } from './firebase-sync.js';
 import { SharedStore } from './shared-store.js';
 import { readSprintFile, writeSprintFile } from './sprint-data.js';
 import { ACHIEVEMENT_TIERS, gameProgress, objectives, starCount } from './game.js';
@@ -34,6 +34,7 @@ const monthName = (s) => toDate(s).toLocaleDateString(undefined, { month: 'short
 
 const PALETTE = ['#3ef0b0', '#8b7bff', '#ffb547', '#ff6b9a', '#4cc9ff', '#f5d77a', '#ff7a45', '#b8f55b', '#c77dff', '#5eead4'];
 const EMOJIS = ['🍫', '🥤', '🍔', '🛒', '🚕', '🎮', '☕', '🍕', '🎬', '👕', '💡', '📱', '🏋️', '✈️', '🎁', '💊', '📚', '🐶', '⛽', '🍺', '💄', '🏠', '🧾', '💸'];
+const PROFILE_EMOJIS = ['😎', '🦊', '🐱', '🐶', '🦁', '🐼', '🐸', '🚀', '🌟', '🍀'];
 const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'JPY', 'AUD', 'CAD', 'CHF'];
 
 // Keep flags, keycaps and joined emoji together in both the picker and toasts.
@@ -144,13 +145,17 @@ async function refreshCatalog(notify = false) {
   }
 }
 
-async function persistSharedCatalog() {
+async function persistSharedCatalog(items) {
   if (!shared || !hasProfile()) return;
-  await shared.queueCatalog(state.categories);
+  await shared.queueCatalog(items);
+  scheduleCatalogSync();
+}
+
+function scheduleCatalogSync() {
   if (catalogTimer) clearTimeout(catalogTimer);
   catalogTimer = setTimeout(async () => {
     catalogTimer = undefined;
-    if (sharedBusy) return persistSharedCatalog();
+    if (sharedBusy) return scheduleCatalogSync();
     await sharedAction(async () => { await shared.flushCatalog(); });
   }, 5000);
 }
@@ -434,7 +439,7 @@ function render({ animate = true, dir = 0, celebrate = true } = {}) {
   const g = game();
   renderHeader(g);
   const sharedNotice = state.tab === 'home' && shared?.hasNewSprint
-    ? `<section class="card row"><span>New shared sprint: <b>${esc(shared.remote.sprint.name)}</b></span><button class="mini" data-act="view-shared">View</button></section>` : '';
+    ? `<section class="card row"><span>${shared.cached ? 'New shared sprint' : 'Shared sprint available'}: <b>${esc(shared.remote.sprint.name)}</b></span><button class="mini" data-act="view-shared">View</button></section>` : '';
   const missingNotice = state.tab === 'home' && shared?.hasMissingSprint
     ? '<section class="card row"><span class="small">This sprint no longer exists in Firebase.</span><button class="mini" data-act="firebase">Manage</button></section>' : '';
   const queueNotice = state.tab === 'home' && shared?.pending.length && !shared.hasMissingSprint
@@ -1254,7 +1259,7 @@ function planUnplanned(key) {
   const s = viewSprint();
   const amount = Math.ceil(h.avg);
   if (existing) {
-    if (existing.archived) { existing.archived = false; DB.put('categories', existing); persistSharedCatalog(); dirty(); }
+    if (existing.archived) { existing.archived = false; DB.put('categories', existing); persistSharedCatalog([existing]); dirty(); }
     toast(`Pre-filled ${esc(existing.emoji)} ${esc(existing.name)} with its average ${money(amount)} — adjust and save`);
     return sprintSheet(s, { prefill: { [existing.id]: amount } });
   }
@@ -1436,11 +1441,13 @@ function sprintSheet(sprint = null, { template = null, prefill = {}, cloud = isS
 async function saveDefaults(allocations) {
   const m = {}; allocations.forEach((a) => { m[a.categoryId] = a.amount; });
   const local = await DB.all('categories');
-  local.forEach((c) => { if (!c.archived) c.defaultAmount = m[c.id] || 0; });
-  await DB.putMany('categories', local);
-  const defaults = new Map(local.map((c) => [c.id, c.defaultAmount]));
+  const changed = local.filter((c) => !c.archived && c.defaultAmount !== (m[c.id] || 0));
+  changed.forEach((c) => { c.defaultAmount = m[c.id] || 0; });
+  if (!changed.length) return;
+  await DB.putMany('categories', changed);
+  const defaults = new Map(changed.map((c) => [c.id, c.defaultAmount]));
   state.categories.forEach((c) => { if (defaults.has(c.id)) c.defaultAmount = defaults.get(c.id); });
-  await persistSharedCatalog();
+  await persistSharedCatalog(changed);
 }
 
 async function saveSharedSprint(sprint) {
@@ -1585,27 +1592,42 @@ function switchSprintSheet() {
 }
 
 /* ------------------------------- global items -------------------------------- */
-function emojiLibrary(onChange) {
+function emojiLibrary({ onChange, onSelect, onClose } = {}) {
+  const savedEmojis = `<div>
+    <p class="lbl">Your saved emoji</p>
+    <div class="card list" id="emoji-library-list"></div>
+  </div>`;
+  let closed = false;
   openSheet({
     title: 'Emoji library',
     body: `
+      ${onSelect ? `<div>
+        <p class="lbl">Suggested profile emoji</p>
+        <div class="emoji-grid" id="emoji-suggestions">
+          ${PROFILE_EMOJIS.map((emoji) => `<button type="button" data-use-emoji="${esc(emoji)}" aria-label="Use ${esc(emoji)}">${esc(emoji)}</button>`).join('')}
+        </div>
+      </div>${savedEmojis}` : ''}
       <form class="emoji-form">
         <div class="cat-preview" id="emoji-preview" style="--accent:var(--gold)" aria-hidden="true">✨</div>
         <label class="field"><span>Emoji or Unicode code points</span><input id="emoji-entry" type="text" maxlength="160" placeholder="🦊 or U+1F98A" autocomplete="off" spellcheck="false" aria-describedby="emoji-help"></label>
         <p class="muted small" id="emoji-help">Use your emoji keyboard (Windows: Win + . · Mac: Control + Command + Space), paste an emoji, or enter hex code points separated by spaces.</p>
-        <button class="btn primary block" type="submit">Save emoji</button>
+        <button class="btn primary block" type="submit">${onSelect ? 'Save and use emoji' : 'Save emoji'}</button>
       </form>
-      <div>
-        <p class="lbl">Your saved emoji</p>
-        <div class="card list" id="emoji-library-list"></div>
-      </div>`,
-    onMount: (el) => {
+      ${onSelect ? '' : savedEmojis}`,
+    onClose: () => { closed = true; onClose?.(); },
+    onMount: (el, close) => {
       const input = $('#emoji-entry', el), list = $('#emoji-library-list', el), preview = $('#emoji-preview', el);
       let busy = false;
+      const useEmoji = (emoji) => {
+        if (closed) return;
+        onSelect(emoji);
+        close();
+      };
       const draw = () => {
         list.innerHTML = state.customEmojis.map((emoji, i) => `
           <div class="emoji-library-row"><span class="cat-ico sm">${esc(emoji)}</span>
             <span class="grow">${[...emoji].map((c) => `U+${c.codePointAt(0).toString(16).toUpperCase()}`).join(' ')}</span>
+            ${onSelect ? `<button type="button" class="mini" data-use-emoji="${esc(emoji)}" aria-label="Use ${esc(emoji)}">Use</button>` : ''}
             <button type="button" class="mini" data-remove="${i}" aria-label="Remove ${esc(emoji)}">Remove</button></div>`).join('')
           || '<p class="muted small center pad">No custom emoji yet. Saved emoji appear in the item picker.</p>';
       };
@@ -1623,6 +1645,13 @@ function emojiLibrary(onChange) {
         draw();
         return true;
       };
+      if (onSelect) {
+        $('#emoji-suggestions button', el).focus({ preventScroll: true });
+        el.addEventListener('click', (e) => {
+          const button = e.target.closest('[data-use-emoji]');
+          if (button && !busy) useEmoji(button.dataset.useEmoji);
+        });
+      }
       input.addEventListener('input', () => { preview.textContent = parseEmoji(input.value) || '✨'; });
       $('.emoji-form', el).addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -1630,9 +1659,15 @@ function emojiLibrary(onChange) {
         const emoji = parseEmoji(input.value);
         if (!emoji) { input.focus(); return toast('Enter one emoji or its Unicode code points', { type: 'warn' }); }
         if ([...EMOJIS, ...state.customEmojis].some((item) => emojiKey(item) === emojiKey(emoji))) {
+          if (onSelect) return useEmoji(emoji);
           return toast('That emoji is already in the item picker', { type: 'warn' });
         }
         if (!(await save([...state.customEmojis, emoji]))) return;
+        if (onSelect) {
+          useEmoji(emoji);
+          toast(`${esc(emoji)} Added to the emoji library`, { type: 'success' });
+          return;
+        }
         input.value = '';
         preview.textContent = emoji;
         replay(preview, 'pop', 500); sfx('coin');
@@ -1701,7 +1736,7 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
         emoji = parseEmoji(eIn.value) || (editing && eIn.value.trim() === cat.emoji ? cat.emoji : '•');
         prev.textContent = emoji; markSelected();
       });
-      $('#c-library', el).onclick = () => emojiLibrary((added) => { drawEmojis(); if (added) select(added); });
+      $('#c-library', el).onclick = () => emojiLibrary({ onChange: (added) => { drawEmojis(); if (added) select(added); } });
       drawEmojis();
       $('#c-colors', el).addEventListener('click', (e) => {
         const b = e.target.closest('[data-c]'); if (!b) return;
@@ -1717,11 +1752,11 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
         if (!icon) {
           eIn.focus(); return toast('Enter one emoji or its Unicode code points', { type: 'warn' });
         }
-        if (state.categories.some((c) => c.id !== cat?.id && c.name.toLowerCase() === name.toLowerCase())) return toast('An item with that name already exists', { type: 'warn' });
+        if (state.categories.some((c) => c.id !== cat?.id && catalogNameKey(c.name) === catalogNameKey(name))) return toast('An item with that name already exists', { type: 'warn' });
         const rec = { ...(cat || { id: uid(), order: state.categories.length, archived: false }), name, emoji: icon, color, defaultAmount: num($('#c-def', el).value) };
         await DB.put('categories', rec);
         if (cat) Object.assign(cat, rec); else state.categories.push(rec);
-        await persistSharedCatalog();
+        await persistSharedCatalog([rec]);
         dirty(); close(); render({ animate: false });
         toast(editing ? 'Item saved' : `${esc(icon)} ${esc(name)} added`, { type: 'success' });
         onSaved?.(cat || rec);
@@ -1729,7 +1764,7 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
       $('#c-arch', el)?.addEventListener('click', async () => {
         cat.archived = !cat.archived;
         await DB.put('categories', cat);
-        await persistSharedCatalog();
+        await persistSharedCatalog([cat]);
         dirty(); close(); render({ animate: false });
         toast(cat.archived ? 'Item archived' : 'Item restored');
       });
@@ -1737,7 +1772,7 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
         if (!(await confirmSheet({ title: 'Delete item?', message: `“${esc(cat.name)}” will be removed from your global list.`, ok: 'Delete', danger: true }))) return;
         cat.archived = true;
         await DB.put('categories', cat);
-        await persistSharedCatalog();
+        await persistSharedCatalog([cat]);
         dirty(); close(); render({ animate: false }); toast('Item deleted');
       });
     },
@@ -1794,8 +1829,7 @@ async function importHistory(data) {
 
 function firebaseSheet() {
   const device = shared?.device;
-  const current = shared?.remote;
-  const history = Object.entries(current?.archives || {}).sort((a, b) => b[1].expiresAt - a[1].expiresAt);
+  const history = Object.entries(shared?.remote?.archives ?? shared?.archives ?? {}).sort((a, b) => b[1].expiresAt - a[1].expiresAt);
   openSheet({
     title: 'Firebase connection',
     body: `
@@ -1888,6 +1922,67 @@ function firebaseSheet() {
   });
 }
 
+async function clearCurrentSprint(button) {
+  const store = shared;
+  const sharedSprint = store?.cached?.sprint ?? store?.remote?.sprint;
+  const sprint = sharedSprint ?? pickCurrent();
+  if (!sprint) return toast('There is no current sprint to clear', { type: 'warn' });
+  if (sharedBusy) return toast('Wait for the current sync to finish', { type: 'warn' });
+  let owner = false;
+  if (sharedSprint && store.remote?.sprint.id === sprint.id) {
+    try {
+      owner = await store.client.isOwner();
+    } catch (err) {
+      toast(`Could not verify Firebase owner access: ${errorText(err)}`, { type: 'warn' });
+    }
+  }
+  if (!button.closest('.sheet-wrap')?.classList.contains('open')) return;
+  openSheet({
+    title: 'Clear current sprint?',
+    body: `
+      <p class="muted">Clear <b>${esc(sprint.name)}</b> and its expenses from this device, including unsynced edits. Other sprints will not be affected.</p>
+      ${owner ? '<p class="muted small">Clearing from Firebase also permanently removes the shared sprint for everyone. It will not be archived.</p>' : sharedSprint ? '<p class="muted small">The Firebase copy will not change. You can open it again later if it is still available.</p>' : ''}
+      <div class="sheet-actions">
+        <button class="btn ${owner ? 'danger-ghost' : 'danger'} grow" id="clear-device">Clear this device</button>
+        ${owner ? '<button class="btn danger grow" id="clear-firebase">Clear Firebase and this device</button>' : ''}
+      </div>`,
+    onMount: (el, close) => {
+      const buttons = $$('button', el);
+      const clear = async (fromFirebase) => {
+        buttons.forEach((button) => { button.disabled = true; });
+        const work = async () => {
+          if (sharedSprint) await store.clearSprint(sprint.id, fromFirebase);
+          else await DB.deleteSprint(sprint.id);
+          if (state.viewId === sprint.id) state.viewId = null;
+          if (state.statsId === sprint.id) state.statsId = null;
+          await load();
+        };
+        try {
+          if (sharedSprint) {
+            if (!(await sharedAction(work))) return;
+          } else {
+            await work();
+            render({ animate: false });
+          }
+          close();
+          toast(fromFirebase ? 'Sprint cleared from Firebase and this device' : 'Sprint cleared from this device', { type: 'success' });
+          if (fromFirebase) {
+            void store.client.publishSprintCleared(sprint.id).catch((err) => {
+              toast(`Sprint cleared, but other devices could not be notified: ${errorText(err)}`, { type: 'warn' });
+            });
+          }
+        } catch (err) {
+          toast(`Could not clear the sprint: ${errorText(err)}`, { type: 'danger' });
+        } finally {
+          buttons.forEach((button) => { button.disabled = false; });
+        }
+      };
+      $('#clear-device', el).onclick = () => clear(false);
+      $('#clear-firebase', el)?.addEventListener('click', () => clear(true));
+    },
+  });
+}
+
 async function swVersion() {
   const ctrl = navigator.serviceWorker?.controller;
   if (!ctrl) return 'dev';
@@ -1907,10 +2002,11 @@ async function settingsSheet() {
     title: 'Settings',
     body: `
       <label class="field"><span>Your name</span><input id="st-name" maxlength="20" placeholder="For the greeting" value="${esc(state.settings.name || '')}"></label>
-      <label class="field"><span>Your emoji (required for shared sprints)</span><select id="st-emoji">
-        <option value="">Choose an emoji</option>
-        ${[...new Set(['😎', '🦊', '🐱', '🐶', '🦁', '🐼', '🐸', '🚀', '🌟', '🍀', ...state.customEmojis, state.settings.emoji].filter(Boolean))].map((e) => `<option${e === state.settings.emoji ? ' selected' : ''}>${esc(e)}</option>`).join('')}
-      </select></label>
+      <label class="field"><span>Your emoji (required for shared sprints)</span>
+        <input id="st-emoji" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="e.g. 🦊" aria-describedby="st-emoji-help" value="${esc(state.settings.emoji || '')}">
+      </label>
+      <p class="muted small" id="st-emoji-help">Type one emoji using your device's emoji keyboard, paste it, or choose one from the library.</p>
+      <button type="button" class="btn ghost block" id="st-emoji-library">Emoji library</button>
       <label class="field"><span>Currency</span><select id="st-cur">${CURRENCIES.map((c) => `<option ${c === state.settings.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       <label class="check"><input type="checkbox" id="st-sound" ${state.settings.sound !== false ? 'checked' : ''}><span>🔊 Sound effects</span></label>
       <div class="sheet-actions"><button class="btn primary grow" id="st-save">Save</button></div>
@@ -1925,6 +2021,7 @@ async function settingsSheet() {
         <label class="btn ghost file-btn">⬆️ Import backup<input type="file" id="st-import" accept="application/json,.json" hidden></label>
       </div>
       <label class="btn ghost file-btn">Import shared sprint history<input type="file" id="st-history" accept="application/json,.json" hidden></label>
+      <button type="button" class="btn danger-ghost block" id="st-clear-sprint">Clear current sprint</button>
       <span class="lbl">App</span>
       <div class="two">
         <button class="btn ghost" id="st-update">🔄 Check for update</button>
@@ -1932,10 +2029,30 @@ async function settingsSheet() {
       </div>
       <p class="muted small center">SprintSaver v${esc(version)} · works offline</p>`,
     onMount: (el, close) => {
+      const emojiInput = $('#st-emoji', el), libraryButton = $('#st-emoji-library', el);
+      libraryButton.onclick = () => emojiLibrary({
+        onSelect: (emoji) => { emojiInput.value = emoji; },
+        onClose: () => libraryButton.focus({ preventScroll: true }),
+      });
       $('#st-firebase', el).onclick = () => { close(); firebaseSheet(); };
+      $('#st-clear-sprint', el).onclick = async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          await clearCurrentSprint(button);
+        } finally {
+          button.disabled = false;
+        }
+      };
       $('#st-save', el).onclick = async () => {
-        const settings = { ...state.settings, name: $('#st-name', el).value.trim(), emoji: $('#st-emoji', el).value, currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
-        if (shared && (!settings.name || !parseEmoji(settings.emoji))) return toast('Shared mode requires a name and emoji', { type: 'warn' });
+        const entered = emojiInput.value.trim();
+        const emoji = entered ? parseEmoji(entered) : '';
+        if (emoji === null || emoji.length > 160) {
+          emojiInput.focus();
+          return toast('Enter one emoji or choose one from the library', { type: 'warn' });
+        }
+        const settings = { ...state.settings, name: $('#st-name', el).value.trim(), emoji, currency: $('#st-cur', el).value, sound: $('#st-sound', el).checked };
+        if (shared && (!settings.name || !settings.emoji)) return toast('Shared mode requires a name and emoji', { type: 'warn' });
         if (shared?.pending.length && settings.currency !== state.settings.currency) return toast('Sync queued changes before changing currency', { type: 'warn' });
         try {
           await DB.setMeta('settings', settings);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DB } from '../js/db.js';
-import { parseFirebaseConfig } from '../js/firebase-sync.js';
+import { mergeCatalogItems, parseFirebaseConfig } from '../js/firebase-sync.js';
 import { SharedStore } from '../js/shared-store.js';
 import { readSprintFile, writeSprintFile } from '../js/sprint-data.js';
 
@@ -98,6 +98,62 @@ test('a failed Firebase read does not authorize removal of the cached sprint', a
   assert.equal(history.length, 0);
 });
 
+test('clearing the device leaves the cloud sprint available without restoring its local cache', async (t) => {
+  const current = fixture();
+  storage(t, current);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 30));
+  const deleteSprint = t.mock.method(DB, 'deleteSprint', async () => {});
+  const clearSprint = t.mock.fn();
+  store.client = { load: async () => current, clearSprint };
+  await store.refresh();
+
+  await store.clearSprint('one');
+  await store.refresh();
+  assert.equal(clearSprint.mock.callCount(), 0);
+  assert.deepEqual(deleteSprint.mock.calls[0].arguments, ['one', project.projectId]);
+  assert.equal(store.active, null);
+  assert.equal(store.pending.length, 0);
+  assert.equal(store.hasNewSprint, true);
+  await store.viewNew();
+  assert.equal(store.active.sprint.id, 'one');
+  assert.equal(store.active.expenses.length, 0);
+});
+
+test('cloud clear keeps the local sprint on failure and preserves the archive list on success', async (t) => {
+  const archives = { older: { name: 'Older sprint', expiresAt: Date.now() + 10000 } };
+  let current = { ...fixture(), archives };
+  storage(t, current);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  await store.queue('one', 'expense-1', expense('one', 30));
+  const deleteSprint = t.mock.method(DB, 'deleteSprint', async () => {});
+  store.client = {
+    load: async () => current,
+    clearSprint: async (id) => {
+      assert.equal(id, 'one');
+      throw new Error('Permission denied');
+    },
+  };
+  await store.refresh();
+  await assert.rejects(store.clearSprint('one', true), /Permission denied/);
+  assert.equal(deleteSprint.mock.callCount(), 0);
+  assert.equal(store.active.expenses[0].amount, 30);
+
+  store.client.clearSprint = async (id) => {
+    assert.equal(id, 'one');
+    current = { sprint: null, currency: 'INR', archives };
+  };
+  await store.clearSprint('one', true);
+  assert.equal(store.remote, null);
+  assert.equal(store.active, null);
+  assert.equal(store.pending.length, 0);
+  await store.refresh();
+  assert.deepEqual(store.archives, archives);
+  assert.equal(store.canStartNew(), true);
+});
+
 test('viewing a new sprint keeps the final archive and recovers unsynced edits separately', async (t) => {
   const old = fixture();
   const { history } = storage(t, old);
@@ -174,6 +230,28 @@ test('the shared item catalog is queued separately and flushes once', async (t) 
   assert.equal(sent.length, 1);
   assert.equal(sent[0][0].defaultAmount, 750);
   assert.equal(reopened.pendingCatalog.length, 0);
+});
+
+test('catalog sync rejects names already saved by another device and keeps the edit for retry', async (t) => {
+  storage(t, fixture());
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  let server = [{ id: 'remote-food', name: 'Food', archived: true }];
+  store.client = { saveCatalog: async (items) => { server = mergeCatalogItems(server, items); return server; } };
+  await store.queueCatalog([{ id: 'local-food', name: '  fOoD  ' }]);
+  await assert.rejects(store.flushCatalog(), /already exists in Firebase/);
+  assert.deepEqual(server.map((item) => item.id), ['remote-food']);
+  assert.equal(store.pendingCatalog.length, 1);
+  await store.queueCatalog([{ id: 'local-food', name: 'Lunch' }]);
+  await store.flushCatalog();
+  assert.deepEqual(server.map((item) => item.name), ['Food', 'Lunch']);
+  assert.equal(store.pendingCatalog.length, 0);
+});
+
+test('catalog sync allows edits to the same item but rejects duplicate names in a batch', () => {
+  const food = { id: 'food', name: 'Food', defaultAmount: 100 };
+  assert.deepEqual(mergeCatalogItems([food], [{ ...food, defaultAmount: 500 }]), [{ ...food, defaultAmount: 500 }]);
+  assert.throws(() => mergeCatalogItems([], [food, { id: 'other', name: 'food' }]), /already exists/);
 });
 
 test('a running sprint blocks replacement; closed and naturally expired sprints allow it', async (t) => {

@@ -7,6 +7,7 @@ export class SharedStore {
     this.config = config;
     this.cacheKey = `current:${config.projectId}`;
     this.remote = null;
+    this.archives = {};
     this.cached = null;
     this.pending = [];
     this.checked = false;
@@ -69,7 +70,9 @@ export class SharedStore {
   }
 
   async refresh() {
-    this.remote = await this.client.load();
+    const workspace = await this.client.load();
+    this.remote = workspace?.sprint ? workspace : null;
+    this.archives = workspace?.archives ?? {};
     this.checked = true;
     if (this.remote && !this.hasNewSprint) await this.setCache(this.remote);
     return this.remote;
@@ -95,24 +98,27 @@ export class SharedStore {
 
   async queueCatalog(items) {
     if (!this.device) throw new Error('Firebase catalog is not connected.');
-    const stamp = Date.now();
+    const stamp = Math.max(Date.now(), (this.pendingCatalog.at(-1)?.time ?? 0) + 1);
     const data = items.map((item, order) => ({ ...item, order: item.order ?? order, updatedAt: stamp }));
     const key = `catalogChange:${this.config.projectId}:${stamp}`;
     await DB.put('sync', { key, project: this.config.projectId, data, time: stamp, type: 'catalog' });
     this.pendingCatalog.push({ key, project: this.config.projectId, data, time: stamp, type: 'catalog' });
-    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data }], []);
-    this.catalog = data;
+    const catalog = new Map((this.catalog ?? []).map((item) => [item.id, item]));
+    data.forEach((item) => catalog.set(item.id, item));
+    this.catalog = [...catalog.values()];
+    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: this.catalog }], []);
   }
 
   async flushCatalog() {
     if (!this.pendingCatalog.length) return this.catalog;
+    const sent = [...this.pendingCatalog];
     const latest = new Map();
-    this.pendingCatalog.forEach((change) => change.data.forEach((item) => latest.set(item.id, item)));
+    sent.forEach((change) => change.data.forEach((item) => latest.set(item.id, item)));
     const saved = await this.client.saveCatalog([...latest.values()]);
-    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: saved }],
-      this.pendingCatalog.map((change) => change.key));
+    const keys = new Set(sent.map((change) => change.key));
+    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: saved }], [...keys]);
     this.catalog = saved;
-    this.pendingCatalog = [];
+    this.pendingCatalog = this.pendingCatalog.filter((change) => !keys.has(change.key));
     return saved;
   }
 
@@ -183,6 +189,17 @@ export class SharedStore {
   async removeMissingSprint() {
     if (!this.hasMissingSprint) throw new Error('Sync to confirm that the sprint no longer exists in Firebase.');
     await this.setCache(null, [...this.pending], this.pending.length ? this.recoveredSprint() : null);
+  }
+
+  async clearSprint(id, fromFirebase = false) {
+    if (fromFirebase) {
+      await this.client.clearSprint(id);
+      this.archives = this.remote?.archives ?? this.archives;
+      this.remote = null;
+    }
+    await DB.deleteSprint(id, this.config.projectId);
+    if (this.cached?.sprint.id === id) this.cached = null;
+    this.pending = this.pending.filter((e) => e.sprintId !== id);
   }
 
   recoveredSprint() {

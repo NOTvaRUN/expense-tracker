@@ -40,6 +40,13 @@ service cloud.firestore {
         && data.writeStart == resource.data.writeStart
         && data.writeEnd == resource.data.writeEnd;
     }
+    function archiveCleanup() {
+      let data = request.resource.data;
+      let before = resource.data;
+      return data.diff(before).affectedKeys().hasOnly(['archives'])
+        && data.archives.diff(before.archives).addedKeys().size() == 0
+        && data.archives.diff(before.archives).changedKeys().size() == 0;
+    }
     function ownerUpdate() {
       let data = request.resource.data;
       let before = resource.data;
@@ -57,16 +64,32 @@ service cloud.firestore {
           }
           && before.sprint.end is string && before.sprint.end < data.sprint.start)
         ||
-        (data.diff(before).affectedKeys().hasOnly(['archives'])
-          && data.archives.diff(before.archives).addedKeys().size() == 0
-          && data.archives.diff(before.archives).changedKeys().size() == 0)
+        archiveCleanup()
       );
+    }
+    function clearCurrent() {
+      return request.resource.data == {
+        'sprint': null,
+        'currency': resource.data.currency,
+        'archives': resource.data.archives
+      };
+    }
+    function startAfterClear() {
+      let data = request.resource.data;
+      return validCurrent() && data.owners.size() == 0
+        && data.currency == resource.data.currency && data.archives == resource.data.archives;
+    }
+    match /members/{id} {
+      allow get: if request.auth != null && request.auth.uid == id;
     }
     match /shared/current {
       allow get: if member();
       allow create: if owner() && validCurrent() && request.resource.data.owners.size() == 0
         && request.resource.data.archives.size() == 0;
-      allow update: if member() && validCurrent() && (ownExpenses() || (owner() && ownerUpdate()));
+      allow update: if member() && (
+        (resource.data.sprint != null && validCurrent() && (ownExpenses() || (owner() && ownerUpdate())))
+        || (owner() && (resource.data.sprint != null ? clearCurrent() : (archiveCleanup() || startAfterClear())))
+      );
     }
     match /sharedCatalog/items {
       allow read: if member();
