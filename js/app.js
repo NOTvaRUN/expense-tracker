@@ -3,7 +3,7 @@ import * as Chart from './charts.js';
 import { confetti, coinBurst, countUp, odometer, flyTo, floatText, flash, replay, spotlight, spotlightIdle, sfx, setSound, initFx, reduceMotion } from './fx.js';
 import { catalogNameKey, parseFirebaseConfig } from './firebase-sync.js';
 import { SharedStore } from './shared-store.js';
-import { readSprintFile, writeSprintFile } from './sprint-data.js';
+import { canActivateSprint, readSprintFile, sprintParticipation, writeSprintFile } from './sprint-data.js';
 import { ACHIEVEMENT_TIERS, gameProgress, objectives, starCount } from './game.js';
 
 /* ---------------------------------- helpers ---------------------------------- */
@@ -61,7 +61,7 @@ const state = {
 let statCache = new Map(), statDate = today();
 const dirty = () => { statCache = new Map(); };
 const FIREBASE_CONFIG = 'sprintsaver-firebase';
-let shared, sharedError = '', sharedBusy = false, syncTimer, catalogTimer;
+let shared, sharedError = '', sharedBusy = false, syncTimer, catalogTimer, sharedRefreshTimer, joiningSprint;
 let syncCancelled = false, syncLockControls = [];
 const syncIndicator = () => $('#sync-indicator');
 function setSyncIndicator(active, label = 'Syncing with Firebase…') {
@@ -94,13 +94,13 @@ function addSharedToState() {
   dirty();
 }
 
-async function sharedAction(work, { refreshView = true } = {}) {
+async function sharedAction(work, { refreshView = true, background = false } = {}) {
   if (sharedBusy) {
     toast('Shared sprint sync is already running', { type: 'warn' });
     return false;
   }
   sharedBusy = true;
-  setSyncIndicator(true);
+  if (!background) setSyncIndicator(true);
   try {
     await work();
     sharedError = '';
@@ -113,7 +113,7 @@ async function sharedAction(work, { refreshView = true } = {}) {
     return false;
   } finally {
     sharedBusy = false;
-    setSyncIndicator(false);
+    if (!background) setSyncIndicator(false);
     if (refreshView) render({ animate: false });
   }
 }
@@ -158,27 +158,21 @@ function scheduleCatalogSync() {
   }, 5000);
 }
 
-async function refreshShared() {
+function scheduleSharedRefresh() {
+  if (sharedRefreshTimer) return;
+  sharedRefreshTimer = setTimeout(() => {
+    sharedRefreshTimer = undefined;
+    if (sharedBusy) scheduleSharedRefresh();
+    else void refreshShared({ background: true });
+  }, 300);
+}
+
+async function refreshShared({ background = false } = {}) {
   if (!shared || !hasProfile()) return false;
   const ok = await sharedAction(async () => {
     await shared.connect(emulator());
-    shared.subscribeChanges((change) => {
-      if (!change || change.error || change.actor === shared.device) return;
-      if (shared.notificationRevision === change.revision) return;
-      shared.notificationRevision = change.revision;
-      let cancelled = false;
-      toast('The shared sprint was updated. It will sync automatically — cancel below', {
-        type: 'info',
-        action: 'Cancel',
-        duration: 8000,
-        onAction: () => { cancelled = true; },
-        onClose: () => {
-          if (!cancelled) setTimeout(() => {
-            if (sharedBusy) setTimeout(() => refreshShared(), 400);
-            else void refreshShared();
-          }, 300);
-        },
-      });
+    shared.subscribeChanges(scheduleSharedRefresh, (err) => {
+      toast(`Could not watch the shared sprint: ${errorText(err)}`, { type: 'warn', duration: 5000 });
     });
     shared.subscribeCatalogChanges(() => {
       useCatalog();
@@ -186,8 +180,10 @@ async function refreshShared() {
     }, (err) => toast(`Could not sync item catalog: ${errorText(err)}`, { type: 'warn', duration: 5000 }));
     scheduleCatalogSync();
     await shared.refresh();
-    addSharedToState();
-  });
+    if (shared.shouldAdoptSprint && shared.remote.currency === state.settings.currency) {
+      await adoptSharedSprint();
+    } else addSharedToState();
+  }, { background });
   if (ok && !shared.hasNewSprint && shared.pending.length) scheduleSync();
   return ok;
 }
@@ -209,15 +205,31 @@ async function showNewShared() {
     if (shared.remote.currency !== state.settings.currency) {
       throw new Error(`Set currency to ${shared.remote.currency} in Settings before opening this shared sprint.`);
     }
-    if (shared.pending.length && !(await confirmSheet({
-      title: 'Keep unsynced edits locally?',
-      message: 'The previous sprint has closed. Your queued edits will be saved on this device in a separate copy and will not be uploaded.',
-      ok: 'Keep copy and view',
-    }))) return;
-    await shared.viewNew();
-    await load();
+    await adoptSharedSprint();
     state.viewId = shared.active.sprint.id;
     state.tab = 'home';
+  });
+}
+
+async function adoptSharedSprint() {
+  const oldId = shared.cached?.sprint.id;
+  const switchView = !state.viewId || state.viewId === oldId;
+  const recovered = shared.pending.length > 0;
+  await shared.viewNew();
+  await load();
+  if (switchView) state.viewId = shared.cached.sprint.id;
+  if (recovered) toast('Unsynced expenses from the previous sprint were kept in a local copy.', { type: 'info' });
+}
+
+function joinOpenedSprint(sprint) {
+  if (!shared?.checked || !shared.client || sharedBusy || shared.hasNewSprint || shared.hasMissingSprint
+    || !navigator.onLine || !hasProfile() || !sprint || !isShared(sprint.id) || status(sprint) !== 'active'
+    || shared.cached.participants?.[shared.device] || joiningSprint === sprint.id) return;
+  joiningSprint = sprint.id;
+  const profile = { name: state.settings.name.trim(), emoji: state.settings.emoji };
+  void shared.client.joinSprint(sprint.id, profile).catch((err) => {
+    if (joiningSprint === sprint.id) joiningSprint = undefined;
+    toast(`Could not join the shared sprint: ${errorText(err)}`, { type: 'warn', duration: 5000 });
   });
 }
 
@@ -262,6 +274,8 @@ const canEndSprint = (s) => !s.end && status(s) === 'active';
 const STATUS_LABEL = { active: 'Live', upcoming: 'Upcoming', completed: 'Completed' };
 const sprintById = (id) => state.sprints.find((s) => s.id === id);
 const sprintCategories = (sprintId) => isShared(sprintId) ? shared.cached.categories : sprintById(sprintId)?.historyCategories;
+const sprintParticipants = (sprint) => isShared(sprint.id) ? shared.cached.participants : sprint.participants;
+const sprintScope = (sprint) => isShared(sprint.id) ? 'Shared current' : sprint.participants ? 'Shared history' : shared ? 'On this device' : '';
 const catById = (id, sprintId) => sprintCategories(sprintId)?.find((c) => c.id === id)
   || state.categories.find((c) => c.id === id) || state.localCategories.find((c) => c.id === id)
   || { id, name: 'Deleted item', emoji: '❔', color: '#777777', archived: true };
@@ -353,7 +367,19 @@ function unplannedHistory() {
 }
 
 function game() {
-  return gameProgress(sprintsAsc().map(stats), state.expenses.length, state.seenBadges, today());
+  const sprints = sprintsAsc().map(stats);
+  let joined = 0, contributed = 0;
+  if (shared?.device) {
+    for (const { sprint, expenses } of sprints) {
+      const roster = sprintParticipants(sprint);
+      const live = isShared(sprint.id);
+      if (!live && !roster) continue;
+      const logged = (live ? shared.cached.expenses : expenses).some((e) => e.author?.id === shared.device);
+      if (logged || roster?.[shared.device]) joined++;
+      if (logged) contributed++;
+    }
+  }
+  return gameProgress(sprints, state.expenses.length, state.seenBadges, today(), { joined, contributed });
 }
 
 // "Saver score" 300–900, inspired by credit scores: savings rate + item discipline.
@@ -448,6 +474,8 @@ function render({ animate = true, dir = 0, celebrate = true } = {}) {
   countUp(view, money);
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
   moveTabGlow();
+  if (state.tab === 'home') joinOpenedSprint(viewSprint());
+  if (state.tab === 'stats') joinOpenedSprint(sprintById(state.statsId) || viewSprint());
   return checkAchievements(g, celebrate);
 }
 
@@ -541,20 +569,6 @@ function txList(expenses, limit = Infinity) {
           <span class="tx-amt">−${money(e.amount)}</span>
         </button>`; }).join('')}
     </div>`).join('');
-}
-
-function spendingByUser(expenses) {
-  const users = new Map();
-  for (const e of expenses) {
-    const key = e.author?.id ?? null;
-    const line = users.get(key) || { name: 'Not attributed', emoji: '—', amount: 0, count: 0, latest: -1 };
-    if (e.author && e.createdAt >= line.latest) {
-      line.name = e.author.name; line.emoji = e.author.emoji; line.latest = e.createdAt;
-    }
-    line.amount += e.amount; line.count++;
-    users.set(key, line);
-  }
-  return [...users.values()].sort((a, b) => b.amount - a.amount);
 }
 
 function renderHome(g) {
@@ -709,6 +723,7 @@ function renderStats(g) {
   const best = done.length ? done.reduce((a, b) => (b.remaining > a.remaining ? b : a)) : null;
   const focus = sprintById(state.statsId) || viewSprint();
   const fs = stats(focus);
+  const team = sprintParticipation(sprintParticipants(focus), fs.expenses);
   const showIdeal = !!focus.end && !focus.endedManually;
   const recent = all.slice(-8);
   const shortLabel = (x) => (x.sprint.name.length > 7 ? x.sprint.name.slice(0, 6) + '…' : x.sprint.name);
@@ -789,10 +804,11 @@ function renderStats(g) {
     ${recurring.length ? `<p class="hint pad-top">💡 ${recurring.length} unplanned expense${recurring.length === 1 ? ' keeps' : 's keep'} coming back. Planning ${recurring.length === 1 ? 'it' : 'them'} turns surprises into budget.</p>` : ''}
   </section>
   ${sectionH('🔍', 'Sprint deep-dive')}
-  <div class="chips-scroll">${sprintsDesc().map((s) => `<button class="pick ${s.id === focus.id ? 'on' : ''}" data-act="stats-focus" data-id="${s.id}">${esc(s.name)}</button>`).join('')}</div>
-  ${fs.expenses.some((e) => e.author) ? `<section class="card chart-card">
-    <div class="chart-h"><h3>Spending by person</h3><span class="muted small">${esc(focus.name)}</span></div>
-    <ul class="legend">${spendingByUser(fs.expenses).map((u) => `<li><span>${esc(u.emoji)} ${esc(u.name)} · ${u.count} logged</span><b>${money(u.amount)}</b></li>`).join('')}</ul>
+  <div class="chips-scroll">${sprintsDesc().map((s) => `<button class="pick ${s.id === focus.id ? 'on' : ''}" data-act="stats-focus" data-id="${s.id}">${esc(s.name)}${sprintScope(s) ? ` · ${sprintScope(s)}` : ''}</button>`).join('')}</div>
+  ${isShared(focus.id) || team.participantCount ? `<section class="card chart-card">
+    <div class="chart-h"><h3>Sprint participation</h3><span class="muted small">${esc(focus.name)}</span></div>
+    <p class="small muted">${team.participantCount} joined · ${team.contributorCount} logged expenses</p>
+    <ul class="legend">${team.people.map((u) => `<li><span>${esc(u.emoji)} ${esc(u.name)} · ${u.count} logged</span><b>${money(u.amount)}</b></li>`).join('')}</ul>
   </section>` : ''}
   <section class="card chart-card">
     <div class="chart-h"><h3>Where it went</h3><span class="muted small">${esc(focus.name)}</span></div>
@@ -838,7 +854,7 @@ function renderSprints() {
     return `<button class="card sprint-card ${st.status} ${s.id === cur?.id ? 'viewing' : ''}" data-act="sprint-menu" data-id="${s.id}">
       <div class="row"><span class="row-l"><b>${esc(s.name)}</b>${done ? starsHtml(starCount(st)) : ''}</span>
         ${done ? `<span class="stage-tag ${over ? 'lost' : 'won'}">${over ? 'Busted' : 'Cleared'}</span>` : `<span class="chip status-${st.status}">${STATUS_LABEL[st.status]}</span>`}</div>
-      <div class="muted small">${isShared(s.id) ? 'Shared · ' : ''}${sprintDates(s, { day: 'numeric', month: 'short', year: 'numeric' })}${s.end ? ` · ${st.totalDays} days` : ''} · ${st.items.length} items${st.unplannedTotal ? ` · <span class="unp-txt">🎲 ${money(st.unplannedTotal)} unplanned</span>` : ''}</div>
+      <div class="muted small">${sprintScope(s) ? `${sprintScope(s)} · ` : ''}${sprintDates(s, { day: 'numeric', month: 'short', year: 'numeric' })}${s.end ? ` · ${st.totalDays} days` : ''} · ${st.items.length} items${st.unplannedTotal ? ` · <span class="unp-txt">🎲 ${money(st.unplannedTotal)} unplanned</span>` : ''}</div>
       <div class="meter sm"><span class="${over ? 'over' : ''}" style="--w:${Math.min(100, st.spentPct)}%"></span></div>
       <div class="row small"><span>Spent <b>${money(st.spent)}</b> of ${money(s.budget)}</span>
       <span class="${over ? 'neg' : 'pos'}">${over ? 'Over' : done ? 'Saved' : 'Left'} <b>${money(Math.abs(st.remaining))}</b></span></div>
@@ -1435,7 +1451,7 @@ async function saveDefaults(allocations) {
   return true;
 }
 
-async function saveSharedSprint(sprint) {
+async function saveSharedSprint(sprint, { activateOn, expectedId, sourceId } = {}) {
   return sharedAction(async () => {
     if (!shared?.checked) {
       await shared.connect(emulator());
@@ -1444,7 +1460,12 @@ async function saveSharedSprint(sprint) {
     }
     if (!shared?.checked || shared.hasNewSprint) throw new Error('Sync and open the current shared sprint first.');
     if (shared.hasMissingSprint) throw new Error('Remove the missing sprint in Firebase connection settings before saving a shared sprint.');
-    if (sprint.id !== shared.cached?.sprint.id && !shared.canStartNew()) {
+    const currentId = shared.cached?.sprint.id ?? null;
+    if (activateOn && (currentId !== expectedId || activateOn !== today())) {
+      throw new Error('The current sprint or date changed. Reopen the sprint menu and try again.');
+    }
+    if (activateOn && !(await shared.client.isOwner())) throw new Error('Only a Firebase workspace owner can activate a sprint.');
+    if (!activateOn && sprint.id !== currentId && !shared.canStartNew()) {
       throw new Error('The shared sprint is still running. End or close it before starting another one.');
     }
     await shared.flush();
@@ -1452,14 +1473,35 @@ async function saveSharedSprint(sprint) {
     if (isShared(sprint.id)) {
       shared.active.expenses.forEach((e) => { if (e.categoryId) referenced.add(e.categoryId); });
     }
-    const categories = mergeCategories(state.categories, shared.cached?.categories.filter((c) => referenced.has(c.id)))
+    const preserved = sprintCategories(sourceId ?? currentId)?.filter((c) => referenced.has(c.id)) ?? [];
+    const categories = mergeCategories(state.categories, mergeCategories(preserved, state.localCategories.filter((c) => referenced.has(c.id))))
       .filter((c) => !c.archived || referenced.has(c.id));
-    const { current, previous } = await shared.client.saveSprint({ sprint, categories, currency: state.settings.currency }, shared.cached?.sprint.id ?? null);
+    const { current, previous } = await shared.client.saveSprint({ sprint, categories, currency: state.settings.currency }, currentId, { activateOn });
     shared.remote = current;
     if (shared.hasNewSprint) await shared.viewNew(previous);
     else await shared.setCache(shared.remote);
     await load();
   }, { refreshView: false });
+}
+
+async function activateSprint(source) {
+  const date = today();
+  if (!canActivateSprint(source, date)) return toast('Only a sprint whose dates include today can be activated.', { type: 'warn' });
+  if (!shared?.checked || shared.hasNewSprint || shared.hasMissingSprint) {
+    return toast('Sync with Firebase and resolve any sprint changes before activating.', { type: 'warn' });
+  }
+  const previous = shared.cached?.sprint;
+  if (!(await confirmSheet({
+    title: 'Activate as current shared sprint?',
+    message: `“${esc(source.name)}” will become current for everyone.${previous ? ` “${esc(previous.name)}” will close and be saved to history.` : ''} Existing expenses on this device won’t be uploaded.`,
+    ok: 'Activate sprint',
+  }))) return;
+  const sprint = { ...source, id: uid(), endedManually: false };
+  if (!(await saveSharedSprint(sprint, { activateOn: date, expectedId: previous?.id ?? null, sourceId: source.id }))) return;
+  state.viewId = shared.cached.sprint.id;
+  state.tab = 'home';
+  render();
+  toast('Shared sprint activated', { type: 'success' });
 }
 
 function sprintMenu(id) {
@@ -1474,6 +1516,7 @@ function sprintMenu(id) {
       </div>
       <div class="menu">
         <button data-m="view"><span>🏠</span>Open on Home</button>
+        ${shared && !isShared(id) && canActivateSprint(s, today()) ? '<button data-m="activate"><span>⚡</span>Activate as current shared sprint</button>' : ''}
         ${isShared(id) ? '' : '<button data-m="share"><span>📤</span>Share sprint history</button>'}
         ${canEndSprint(s) ? '<button data-m="end"><span>🏁</span>End sprint</button>' : ''}
         <button data-m="edit"><span>✏️</span>Edit dates, budget &amp; items</button>
@@ -1488,6 +1531,7 @@ function sprintMenu(id) {
       close();
       await new Promise((r) => setTimeout(r, 60));
       if (m === 'view') { state.viewId = id; state.tab = 'home'; render(); }
+      if (m === 'activate') await activateSprint(s);
       if (m === 'end') await endSprint(id);
       if (m === 'edit') sprintSheet(s);
       if (m === 'dup') sprintSheet(null, { template: s });
@@ -1951,11 +1995,6 @@ async function clearCurrentSprint(button) {
           }
           close();
           toast(fromFirebase ? 'Sprint cleared from Firebase and this device' : 'Sprint cleared from this device', { type: 'success' });
-          if (fromFirebase) {
-            void store.client.publishSprintCleared(sprint.id).catch((err) => {
-              toast(`Sprint cleared, but other devices could not be notified: ${errorText(err)}`, { type: 'warn' });
-            });
-          }
         } catch (err) {
           toast(`Could not clear the sprint: ${errorText(err)}`, { type: 'danger' });
         } finally {

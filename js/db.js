@@ -163,10 +163,10 @@ export const DB = {
   },
 };
 
-function saveHistory(tx, { sprint, categories, expenses }, newOnly = false) {
+function saveHistory(tx, { sprint, categories, expenses, participants }, newOnly = false) {
   const sprints = tx.objectStore('sprints'), items = tx.objectStore('categories'), entries = tx.objectStore('expenses');
   const add = () => {
-    sprints.add({ ...sprint, historyCategories: categories });
+    sprints.add({ ...sprint, historyCategories: categories, ...(participants ? { participants } : {}) });
     categories.forEach((item) => {
       const existing = items.getKey(item.id);
       existing.onsuccess = () => { if (existing.result === undefined) items.add({ ...item, archived: true }); };

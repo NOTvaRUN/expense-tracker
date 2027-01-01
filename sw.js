@@ -4,7 +4,7 @@
  * installs the new version in the background and the app shows an "Update" banner.
  * User data lives in IndexedDB, which is never touched by cache updates.
  */
-const VERSION = '2.3.19';
+const VERSION = '2.3.20';
 const CACHE = `sprintsaver-${VERSION}`;
 
 const ASSETS = [

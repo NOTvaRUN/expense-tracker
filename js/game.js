@@ -4,6 +4,8 @@ const badge = (id, icon, name, desc, xp, metric, target = 1) => ({ id, icon, nam
 export const ACHIEVEMENT_TIERS = [
   { id: 'starter', name: 'Starter', badges: [
     badge('first', '🚀', 'Lift-off', 'Create your first sprint', 25, 'sprints'),
+    badge('join-shared', '🤝', 'Team Player', 'Join your first shared sprint', 25, 'joined'),
+    badge('log-shared', '🧾', 'Shared Ledger', 'Log an expense in a shared sprint', 50, 'contributed'),
     badge('log1', '🧾', 'First Entry', 'Log your first expense', 25, 'expenses'),
     badge('log10', '✍️', 'Tracker', 'Log 10 expenses', 50, 'expenses', 10),
     badge('finish1', '🏁', 'Finish Line', 'Finish your first sprint', 50, 'finished'),
@@ -16,6 +18,7 @@ export const ACHIEVEMENT_TIERS = [
   ] },
   { id: 'skilled', name: 'Skilled', badges: [
     badge('log25', '🖊️', 'Paper Trail', 'Log 25 expenses', 125, 'expenses', 25),
+    badge('log-shared3', '👥', 'Regular Contributor', 'Log expenses in 3 different shared sprints', 150, 'contributed', 3),
     badge('finish3', '🧱', 'Habit Builder', 'Finish 3 tracked sprints', 150, 'tracked', 3),
     badge('track7', '📅', 'Seven Dates', 'Log expenses on 7 different days in one sprint', 150, 'loggingDays', 7),
     badge('quiet7', '🌿', 'Quiet Week', 'Record 7 no-spend days in one finished tracked sprint', 150, 'trackedQuietDays', 7),
@@ -80,8 +83,9 @@ function longestRun(values) {
   return best;
 }
 
-export function gameProgress(sprints, expenseCount, earnedBadges, today) {
+export function gameProgress(sprints, expenseCount, earnedBadges, today, { joined = 0, contributed = 0 } = {}) {
   const m = {
+    joined, contributed,
     sprints: sprints.length, expenses: expenseCount, finished: 0, fullyPlanned: 0,
     quietDays: 0, wins: 0, withinLimits: 0, noSurprises: 0, saved20: 0, saved50: 0, bestStreak: 0,
     loggingDays: 0, tracked: 0, trackedQuietDays: 0, itemsUsed: 0, buffered: 0, rebounds: 0,

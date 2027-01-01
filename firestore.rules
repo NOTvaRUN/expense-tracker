@@ -23,12 +23,52 @@ service cloud.firestore {
     }
     function validCurrent() {
       let data = request.resource.data;
-      return data.keys().hasOnly(['sprint', 'categories', 'owners', 'currency', 'archives', 'writeSprintId', 'writeStart', 'writeEnd'])
+      return data.keys().hasOnly(['sprint', 'categories', 'owners', 'participants', 'currency', 'archives', 'writeSprintId', 'writeStart', 'writeEnd'])
         && data.sprint is map && data.sprint.id is string && data.sprint.id == data.writeSprintId
         && data.sprint.start is string && data.sprint.start == data.writeStart && data.sprint.end == data.writeEnd
         && data.categories is list && data.categories.size() <= 200
         && data.currency is string && data.currency.matches('^[A-Z]{3}$')
-        && data.archives is map && data.owners is map;
+        && data.archives is map && data.owners is map && data.get('participants', {}) is map
+        && data.get('participants', {}).size() <= 200;
+    }
+    function ownParticipation() {
+      let data = request.resource.data;
+      let uid = request.auth.uid;
+      let roster = data.get('participants', {});
+      let profile = roster.get(uid, {});
+      return data.diff(resource.data).affectedKeys().hasOnly(['participants'])
+        && roster.diff(resource.data.get('participants', {})).affectedKeys().hasOnly([uid])
+        && profile is map && profile.keys().hasOnly(['name', 'emoji'])
+        && profile.name is string && profile.name.size() > 0 && profile.name.size() <= 20
+        && profile.emoji is string && profile.emoji.size() > 0 && profile.emoji.size() <= 160
+        && !resource.data.sprint.get('endedManually', false);
+    }
+    function activationDate(date, sprint) {
+      let midnight = timestamp.date(int(date[0:4]), int(date[5:7]), int(date[8:10]));
+      // A local calendar day can begin at UTC+14 and end at UTC-12.
+      return sprint.start <= date && (sprint.end == null || date <= sprint.end)
+        && !sprint.get('endedManually', false)
+        && request.time >= midnight - duration.value(14, 'h')
+        && request.time < midnight + duration.value(36, 'h');
+    }
+    function validRollover(before, data) {
+      let id = before.sprint.id;
+      let entry = data.archives[id];
+      let base = {
+        'name': before.sprint.name,
+        'end': before.sprint.end,
+        'endedManually': before.sprint.get('endedManually', false),
+        'archivedAt': request.time
+      };
+      let closedOn = entry.get('closedOn', null);
+      return data.owners.size() == 0 && data.get('participants', {}).size() == 0
+        && !exists(archived(id)) && existsAfter(archived(id))
+        && data.archives.diff(before.archives).affectedKeys().hasOnly([id])
+        && entry.diff(base).affectedKeys().hasOnly(['closedOn'])
+        && getAfter(archived(id)).data.get('closedOn', null) == closedOn
+        && (closedOn == null ? before.sprint.end is string && before.sprint.end < data.sprint.start
+          : closedOn is string && closedOn.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            && activationDate(closedOn, data.sprint));
     }
     function ownExpenses() {
       let data = request.resource.data;
@@ -51,18 +91,10 @@ service cloud.firestore {
       let data = request.resource.data;
       let before = resource.data;
       return data.currency == before.currency && (
-        (data.sprint.id == before.sprint.id && data.owners == before.owners && data.archives == before.archives)
+        (data.sprint.id == before.sprint.id && data.owners == before.owners && data.archives == before.archives
+          && data.get('participants', {}) == before.get('participants', {}))
         ||
-        (data.sprint.id != before.sprint.id && data.owners.size() == 0
-          && !exists(archived(before.sprint.id)) && existsAfter(archived(before.sprint.id))
-          && data.archives.diff(before.archives).affectedKeys().hasOnly([before.sprint.id])
-          && data.archives[before.sprint.id] == {
-            'name': before.sprint.name,
-            'end': before.sprint.end,
-            'endedManually': before.sprint.get('endedManually', false),
-            'archivedAt': request.time
-          }
-          && before.sprint.end is string && before.sprint.end < data.sprint.start)
+        (data.sprint.id != before.sprint.id && validRollover(before, data))
         ||
         archiveCleanup()
       );
@@ -76,7 +108,7 @@ service cloud.firestore {
     }
     function startAfterClear() {
       let data = request.resource.data;
-      return validCurrent() && data.owners.size() == 0
+      return validCurrent() && data.owners.size() == 0 && data.get('participants', {}).size() == 0
         && data.currency == resource.data.currency && data.archives == resource.data.archives;
     }
     match /members/{id} {
@@ -85,9 +117,10 @@ service cloud.firestore {
     match /shared/current {
       allow get: if member();
       allow create: if owner() && validCurrent() && request.resource.data.owners.size() == 0
+        && request.resource.data.get('participants', {}).size() == 0
         && request.resource.data.archives.size() == 0;
       allow update: if member() && (
-        (resource.data.sprint != null && validCurrent() && (ownExpenses() || (owner() && ownerUpdate())))
+        (resource.data.sprint != null && validCurrent() && (ownExpenses() || ownParticipation() || (owner() && ownerUpdate())))
         || (owner() && (resource.data.sprint != null ? clearCurrent() : (archiveCleanup() || startAfterClear())))
       );
     }
@@ -98,16 +131,23 @@ service cloud.firestore {
     }
     match /sprintArchives/{id} {
       function expired() { return request.time >= resource.data.archivedAt + duration.value(30, 'd'); }
+      function validArchive() {
+        let before = get(current()).data;
+        let data = request.resource.data;
+        return data.diff({
+          'sprint': before.sprint,
+          'categories': before.categories,
+          'owners': before.owners,
+          'currency': before.currency,
+          'archivedAt': request.time
+        }).affectedKeys().hasOnly(['participants', 'closedOn'])
+          && data.get('participants', {}) == before.get('participants', {})
+          && data.get('closedOn', null) == getAfter(current()).data.archives[id].get('closedOn', null);
+      }
       allow get: if member() && !expired();
       allow create: if owner()
         && id == get(current()).data.sprint.id && getAfter(current()).data.sprint.id != id
-        && request.resource.data == {
-          'sprint': get(current()).data.sprint,
-          'categories': get(current()).data.categories,
-          'owners': get(current()).data.owners,
-          'currency': get(current()).data.currency,
-          'archivedAt': request.time
-        };
+        && validArchive();
       allow delete: if owner() && expired();
     }
     // Member records are managed only by the project owner in the Firebase console.

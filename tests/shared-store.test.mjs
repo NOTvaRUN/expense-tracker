@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DB } from '../js/db.js';
 import { mergeCatalogItems, parseFirebaseConfig } from '../js/firebase-sync.js';
 import { SharedStore } from '../js/shared-store.js';
-import { readSprintFile, writeSprintFile } from '../js/sprint-data.js';
+import { canActivateSprint, closeArchivedSprint, readSprintFile, sprintParticipation, writeSprintFile } from '../js/sprint-data.js';
 
 const project = { projectId: 'demo-sprintsaver' };
 const fixture = (id = 'one') => ({
@@ -116,6 +116,7 @@ test('clearing the device leaves the cloud sprint available without restoring it
   assert.equal(store.active, null);
   assert.equal(store.pending.length, 0);
   assert.equal(store.hasNewSprint, true);
+  assert.equal(store.shouldAdoptSprint, false);
   await store.viewNew();
   assert.equal(store.active.sprint.id, 'one');
   assert.equal(store.active.expenses.length, 0);
@@ -173,6 +174,51 @@ test('viewing a new sprint keeps the final archive and recovers unsynced edits s
   assert.equal(history.find((s) => s.sprint.id === 'one').expenses[0].amount, 10);
   assert.equal(history.find((s) => s.sprint.id !== 'one').expenses[0].amount, 30);
   assert.equal(store.pending.length, 0);
+});
+
+test('activating an overlapping sprint keeps the selected dates and persists the outgoing sprint and roster', async (t) => {
+  const old = { ...fixture(), participants: { 'device-owner': { name: 'Alex', emoji: '⭐' } } };
+  old.expenses = [{ ...expense('one', 30), date: '2026-01-10' }];
+  const { history } = storage(t, old);
+  const today = '2026-01-05';
+  const next = { ...fixture('two'), archives: { one: { closedOn: today, expiresAt: Date.now() + 10000 } } };
+  next.sprint.start = '2026-01-03';
+  assert.equal(canActivateSprint(next.sprint, today), true);
+  assert.equal(canActivateSprint(next.sprint, next.sprint.start), true);
+  assert.equal(canActivateSprint(next.sprint, next.sprint.end), true);
+  assert.equal(canActivateSprint(next.sprint, '2026-01-02'), false);
+  assert.equal(canActivateSprint(next.sprint, '2026-01-15'), false);
+  assert.equal(canActivateSprint({ ...next.sprint, end: null }, '2026-01-15'), true);
+  const store = new SharedStore(project);
+  await store.loadLocal();
+  store.client = { load: async () => next, loadArchive: async () => closeArchivedSprint(old, today) };
+  await store.refresh();
+  assert.equal(store.shouldAdoptSprint, true);
+  await store.viewNew();
+  const reopened = new SharedStore(project);
+  await reopened.loadLocal();
+  assert.deepEqual(reopened.active.sprint, next.sprint);
+  assert.deepEqual(reopened.active.expenses, []);
+  assert.equal(history[0].sprint.endedManually, true);
+  assert.equal(history[0].sprint.end, '2026-01-10');
+  assert.deepEqual(history[0].expenses, old.expenses);
+  assert.deepEqual(history[0].participants, old.participants);
+  assert.equal(closeArchivedSprint({ ...old, expenses: [] }, today).sprint.end, today);
+});
+
+test('participation separates contributors from people who opened without logging', () => {
+  const roster = { viewer: { name: 'Sam', emoji: 'S' }, logger: { name: 'Alex', emoji: 'A' } };
+  const team = sprintParticipation(roster, [
+    { author: { id: 'logger' }, amount: 3 },
+    { author: { id: 'logger' }, amount: 7 },
+    { author: { id: 'legacy', name: 'Jo', emoji: 'J' }, amount: 5 },
+    { amount: 4 },
+  ]);
+  assert.equal(team.participantCount, 3);
+  assert.equal(team.contributorCount, 2);
+  assert.deepEqual(team.people.map(({ name, amount, count }) => [name, amount, count]), [
+    ['Alex', 10, 2], ['Jo', 5, 1], ['Not attributed', 4, 1], ['Sam', 0, 0],
+  ]);
 });
 
 test('catalog snapshots subscribe independently of sprint notifications and only once per connection', async (t) => {

@@ -1,4 +1,4 @@
-import { MAX_SHARED_EXPENSES, RETENTION_MS, validateSprintData } from './sprint-data.js';
+import { canActivateSprint, closeArchivedSprint, MAX_SHARED_EXPENSES, RETENTION_MS, validateSprintData } from './sprint-data.js';
 
 const SDK = 'https://www.gstatic.com/firebasejs/12.5.0/';
 const ITEM_ID = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -37,14 +37,12 @@ export function parseFirebaseConfig(input) {
 }
 
 export async function connectFirebase(config, emulator) {
-  const [app, auth, fs, rtdb] = await Promise.all([
+  const [app, auth, fs] = await Promise.all([
     import(`${SDK}firebase-app.js`), import(`${SDK}firebase-auth.js`), import(`${SDK}firebase-firestore.js`),
-    import(`${SDK}firebase-database.js`),
   ]);
   const firebase = app.initializeApp(config, config.projectId);
   const authClient = auth.getAuth(firebase);
   const db = fs.getFirestore(firebase);
-  const realtime = rtdb.getDatabase(firebase, config.databaseURL || `https://${config.projectId}-default-rtdb.firebaseio.com`);
   if (emulator) {
     auth.connectAuthEmulator(authClient, 'http://127.0.0.1:9099', { disableWarnings: true });
     fs.connectFirestoreEmulator(db, '127.0.0.1', 8080);
@@ -54,7 +52,6 @@ export async function connectFirebase(config, emulator) {
   const current = fs.doc(db, 'shared', 'current');
   const catalog = fs.doc(db, 'sharedCatalog', 'items');
   const archive = (id) => fs.doc(db, 'sprintArchives', id);
-  const changeRef = rtdb.ref(realtime, 'sprintChanges/current');
 
   const readCatalog = (snapshot) => {
     if (!snapshot.exists()) return null;
@@ -69,14 +66,14 @@ export async function connectFirebase(config, emulator) {
 
   const read = (snapshot) => {
     if (!snapshot.exists()) return null;
-    const { sprint, categories, currency, owners, archives: index = {} } = snapshot.data();
-    const archives = Object.fromEntries(Object.entries(index).map(([id, entry]) => [
-      id, { name: entry.name, end: entry.end, endedManually: entry.endedManually, expiresAt: entry.archivedAt.toMillis() + RETENTION_MS },
+    const { sprint, categories, currency, owners, participants = {}, archives: index = {}, closedOn } = snapshot.data();
+    const archives = Object.fromEntries(Object.entries(index).map(([id, { archivedAt, ...entry }]) => [
+      id, { ...entry, expiresAt: archivedAt.toMillis() + RETENTION_MS },
     ]));
     if (sprint === null) return { sprint, currency, archives };
     const expenses = Object.entries(owners).flatMap(([device, entries]) =>
       Object.values(entries).map((e) => ({ ...e, author: { ...e.author, id: device } })));
-    return { ...validateSprintData({ sprint, categories, expenses, currency }), archives };
+    return { ...closeArchivedSprint(validateSprintData({ sprint, categories, expenses, currency }), closedOn), archives, participants };
   };
 
   return {
@@ -85,10 +82,18 @@ export async function connectFirebase(config, emulator) {
       const member = await fs.getDocFromServer(fs.doc(db, 'members', user.uid));
       return member.data()?.role === 'owner';
     },
-    subscribeChanges(onChange) {
-      return rtdb.onValue(changeRef, (snapshot) => {
-        onChange(snapshot.exists() ? snapshot.val() : null);
-      }, (err) => onChange({ error: err.code || err.message }));
+    subscribeChanges(onChange, onError) {
+      return fs.onSnapshot(current, { includeMetadataChanges: true }, (snapshot) => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+        let workspace;
+        try {
+          workspace = read(snapshot);
+        } catch (err) {
+          onError(err);
+          return;
+        }
+        onChange(workspace);
+      }, onError);
     },
     subscribeCatalogChanges(onChange, onError) {
       return fs.onSnapshot(catalog, { includeMetadataChanges: true }, (snapshot) => {
@@ -123,18 +128,11 @@ export async function connectFirebase(config, emulator) {
         tx.set(catalog, { items, updatedAt: fs.serverTimestamp(), updatedBy: user.uid });
       });
     },
-    async publishChange(sprintId) {
-      await rtdb.runTransaction(changeRef, (before) => {
-        if (before && before.sprintId === sprintId && before.actor === user.uid) {
-          return { ...before, revision: (before.revision || 0) + 1, changedAt: Date.now() };
-        }
-        return { revision: (before?.revision || 0) + 1, sprintId, actor: user.uid, changedAt: Date.now() };
-      });
-    },
-    async publishSprintCleared(id) {
-      await rtdb.runTransaction(changeRef, (before) => {
-        if (before?.sprintId && before.sprintId !== id) return;
-        return { revision: (before?.revision || 0) + 1, sprintId: '', actor: user.uid, changedAt: Date.now() };
+    async joinSprint(sprintId, profile) {
+      await fs.runTransaction(db, async (tx) => {
+        const data = (await tx.get(current)).data();
+        if (data?.sprint?.id !== sprintId || data.sprint.endedManually || data.participants?.[user.uid]) return;
+        tx.update(current, new fs.FieldPath('participants', user.uid), profile);
       });
     },
     async load() {
@@ -154,12 +152,14 @@ export async function connectFirebase(config, emulator) {
       await fs.runTransaction(db, async (tx) => { tx.update(current, ...fields); });
       const server = read(await fs.getDocFromServer(current));
       if (server?.sprint?.id !== sprint.id) throw new Error('Firestore did not confirm the saved expense changes.');
-      await this.publishChange(sprint.id);
       return server;
     },
-    async saveSprint(data, expectedId) {
+    async saveSprint(data, expectedId, { activateOn } = {}) {
       const clean = validateSprintData({ ...data, expenses: [] });
       checkSharedCapacity(clean);
+      if (activateOn && !canActivateSprint(clean.sprint, activateOn)) {
+        throw new Error('Only a sprint whose dates include today can be activated.');
+      }
       const result = await fs.runTransaction(db, async (tx) => {
         const snapshot = await tx.get(current);
         const workspace = read(snapshot);
@@ -173,27 +173,26 @@ export async function connectFirebase(config, emulator) {
           validateSprintData({ ...clean, expenses });
           checkSharedCapacity({ ...clean, expenses });
           tx.update(current, { sprint, categories, writeSprintId: sprint.id, writeStart: sprint.start, writeEnd: sprint.end });
-          return { current: { ...clean, expenses, archives: before.archives } };
+          return { previous: null };
         }
-        if (before && (!before.sprint.end || before.sprint.end >= sprint.start)) {
+        if (before && !activateOn && (!before.sprint.end || before.sprint.end >= sprint.start)) {
           throw new Error('End the previous shared sprint before starting a new one, and choose a later start date.');
         }
         const index = { ...snapshot.data()?.archives };
-        const archives = { ...workspace?.archives };
         if (before) {
           const { sprint: oldSprint, categories: oldCategories, owners } = snapshot.data();
-          tx.set(archive(oldSprint.id), { sprint: oldSprint, categories: oldCategories, owners, currency, archivedAt: fs.serverTimestamp() });
+          const closure = activateOn ? { closedOn: activateOn } : {};
+          tx.set(archive(oldSprint.id), { sprint: oldSprint, categories: oldCategories, owners, currency,
+            participants: before.participants, archivedAt: fs.serverTimestamp(), ...closure });
           const details = { name: oldSprint.name, end: oldSprint.end, endedManually: oldSprint.endedManually === true };
-          index[oldSprint.id] = { ...details, archivedAt: fs.serverTimestamp() };
-          archives[oldSprint.id] = { ...details, expiresAt: Date.now() + RETENTION_MS };
+          index[oldSprint.id] = { ...details, archivedAt: fs.serverTimestamp(), ...closure };
         }
-        tx.set(current, { sprint, categories, currency, archives: index, owners: {},
+        tx.set(current, { sprint, categories, currency, archives: index, owners: {}, participants: {},
           writeSprintId: sprint.id, writeStart: sprint.start, writeEnd: sprint.end });
-        return { current: { ...clean, archives }, previous: before };
+        return { previous: closeArchivedSprint(before, activateOn) };
       });
       const server = read(await fs.getDocFromServer(current));
       if (server?.sprint?.id !== clean.sprint.id) throw new Error('Firestore did not confirm the sprint update.');
-      await this.publishChange(clean.sprint.id);
       return { ...result, current: server };
     },
     async clearSprint(expectedId) {

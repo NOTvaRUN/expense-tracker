@@ -13,6 +13,40 @@ const span = (start, end) => (Date.parse(end) - Date.parse(start)) / 86400000;
 export const RETENTION_MS = 30 * 86400000;
 export const MAX_SHARED_EXPENSES = 1000;
 
+export function canActivateSprint(sprint, date) {
+  return sprint.start <= date && (!sprint.end || date <= sprint.end);
+}
+
+export function closeArchivedSprint(data, date) {
+  if (!data || !date || data.sprint.endedManually || (data.sprint.end && data.sprint.end < date)) return data;
+  const end = data.expenses.reduce((last, expense) => expense.date > last ? expense.date : last,
+    date < data.sprint.start ? data.sprint.start : date);
+  return { ...data, sprint: { ...data.sprint, end, endedManually: true } };
+}
+
+export function sprintParticipation(participants = {}, expenses = []) {
+  const users = new Map(Object.entries(participants).map(([id, profile]) => [
+    id, { ...profile, amount: 0, count: 0, latest: Infinity },
+  ]));
+  for (const { author, amount, createdAt } of expenses) {
+    const id = author?.id ?? null;
+    const user = users.get(id) ?? { name: 'Not attributed', emoji: '-', amount: 0, count: 0, latest: -1 };
+    if (author && (createdAt ?? 0) >= user.latest) {
+      user.name = author.name;
+      user.emoji = author.emoji;
+      user.latest = createdAt ?? 0;
+    }
+    user.amount += amount;
+    user.count++;
+    users.set(id, user);
+  }
+  return {
+    people: [...users.values()].sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name)),
+    participantCount: users.size - Number(users.has(null)),
+    contributorCount: [...users].filter(([id, user]) => id !== null && user.count).length,
+  };
+}
+
 export function validateSprintData({ sprint, categories, expenses, currency } = {}) {
   if (!sprint || !id(sprint.id) || !text(sprint.name, 30) || !sprint.name.trim()
     || !day(sprint.start) || (sprint.end !== null && (!day(sprint.end) || span(sprint.start, sprint.end) < 0 || span(sprint.start, sprint.end) > 3660))

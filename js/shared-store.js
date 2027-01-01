@@ -1,11 +1,12 @@
 import { DB } from './db.js';
 import { checkSharedCapacity, connectFirebase } from './firebase-sync.js';
-import { applyExpenseChanges, validateSprintData } from './sprint-data.js';
+import { applyExpenseChanges, closeArchivedSprint, validateSprintData } from './sprint-data.js';
 
 export class SharedStore {
   constructor(config) {
     this.config = config;
     this.cacheKey = `current:${config.projectId}`;
+    this.dismissedKey = `dismissed:${config.projectId}`;
     this.remote = null;
     this.archives = {};
     this.cached = null;
@@ -19,6 +20,7 @@ export class SharedStore {
     const rows = await DB.all('sync');
     this.cached = rows.find((row) => row.key === this.cacheKey)?.data ?? null;
     this.device = rows.find((row) => row.key === this.cacheKey)?.device ?? null;
+    this.dismissedSprintId = rows.find((row) => row.key === this.dismissedKey)?.id;
     this.pending = rows.filter((row) => row.project === this.config.projectId && row.key.startsWith('expense:'))
       .sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
     const catalogRow = rows.find((row) => row.key === `catalog:${this.config.projectId}`);
@@ -33,9 +35,13 @@ export class SharedStore {
     return this.client;
   }
 
-  subscribeChanges(onChange) {
+  subscribeChanges(onChange, onError) {
     if (!this.client || this.unsubscribeChanges) return;
-    this.unsubscribeChanges = this.client.subscribeChanges(onChange);
+    this.unsubscribeChanges = this.client.subscribeChanges(onChange, (err) => {
+      this.unsubscribeChanges?.();
+      this.unsubscribeChanges = undefined;
+      onError(err);
+    });
   }
 
   subscribeCatalogChanges(onChange, onError) {
@@ -68,6 +74,10 @@ export class SharedStore {
 
   get hasMissingSprint() {
     return this.checked && !this.remote && !!this.cached;
+  }
+
+  get shouldAdoptSprint() {
+    return this.hasNewSprint && this.remote.sprint.id !== this.dismissedSprintId;
   }
 
   canStartNew() {
@@ -183,6 +193,7 @@ export class SharedStore {
 
   cachedHistory(meta) {
     const data = this.cached;
+    if (meta?.closedOn) return closeArchivedSprint(data, meta.closedOn);
     const beforeNew = new Date(Date.parse(this.remote.sprint.start) - 86400000).toISOString().slice(0, 10);
     const end = meta?.end || data.sprint.end || beforeNew;
     if (end < data.sprint.start || data.expenses.some((e) => e.date > end)) return data;
@@ -206,12 +217,16 @@ export class SharedStore {
       this.remote = null;
     }
     await DB.deleteSprint(id, this.config.projectId);
+    if (!fromFirebase) {
+      await DB.put('sync', { key: this.dismissedKey, id });
+      this.dismissedSprintId = id;
+    }
     if (this.cached?.sprint.id === id) this.cached = null;
     this.pending = this.pending.filter((e) => e.sprintId !== id);
   }
 
   recoveredSprint() {
-    const data = this.active;
+    const { participants, ...data } = this.active;
     const id = crypto.randomUUID();
     const dates = data.expenses.map((e) => e.date).sort();
     const start = dates[0] < data.sprint.start ? dates[0] : data.sprint.start;

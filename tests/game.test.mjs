@@ -52,6 +52,19 @@ test('achievement XP can reach level 5 without the level reward unlocking itself
   assert.equal(badge(at, 'lvl5').unlocked, true);
 });
 
+test('opening a shared sprint earns the join badge without crediting expenses', () => {
+  const opened = gameProgress([], 0, [], TODAY, { joined: 1, contributed: 0 });
+  assert.equal(badge(opened, 'join-shared').unlocked, true);
+  assert.equal(badge(opened, 'log-shared').unlocked, false);
+
+  const loggedTwice = gameProgress([], 0, [], TODAY, { joined: 4, contributed: 2 });
+  assert.equal(badge(loggedTwice, 'log-shared').unlocked, true);
+  assert.equal(badge(loggedTwice, 'log-shared3').progress, 2);
+  assert.equal(badge(loggedTwice, 'log-shared3').unlocked, false);
+  const loggedThree = gameProgress([], 0, [], TODAY, { joined: 4, contributed: 3 });
+  assert.equal(badge(loggedThree, 'log-shared3').unlocked, true);
+});
+
 test('Hall of Fame needs seven consecutive 3-star clears with real tracked spending', () => {
   const clear = (i, overrides = {}) => sprint({ start: dateAfter('2025-01-01', i * 7), ...overrides });
   const six = daysThrough(6).map((i) => clear(i));
