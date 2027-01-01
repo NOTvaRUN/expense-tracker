@@ -175,7 +175,8 @@ test('viewing a new sprint keeps the final archive and recovers unsynced edits s
   assert.equal(store.pending.length, 0);
 });
 
-test('catalog notifications subscribe independently of sprint notifications and only once per connection', () => {
+test('catalog snapshots subscribe independently of sprint notifications and only once per connection', async (t) => {
+  storage(t, fixture());
   const store = new SharedStore(project);
   const listeners = new Map(), received = [];
   const subscribe = (key, handler) => {
@@ -183,7 +184,7 @@ test('catalog notifications subscribe independently of sprint notifications and 
     listeners.set(key, handler);
     return () => listeners.delete(key);
   };
-  const onCatalogChange = (change) => received.push(change);
+  const onCatalogChange = () => received.push(store.activeCatalog);
   store.subscribeCatalogChanges(onCatalogChange);
   store.client = {
     subscribeChanges: (handler) => subscribe('sprint', handler),
@@ -192,7 +193,7 @@ test('catalog notifications subscribe independently of sprint notifications and 
   store.subscribeChanges(() => assert.fail('Catalog updates must not notify the sprint listener'));
   store.subscribeCatalogChanges(onCatalogChange);
   store.subscribeCatalogChanges(onCatalogChange);
-  const change = { revision: 3, actor: 'other-device' };
+  const change = [{ id: 'food', name: 'Food' }];
   listeners.get('catalog')(change);
   assert.deepEqual(received, [change]);
 
@@ -212,12 +213,11 @@ test('the shared item catalog is queued separately and flushes once', async (t) 
   const sent = [];
   store.client = {
     uid: 'device-owner',
-    loadCatalog: async () => null,
-    saveCatalog: async (items) => { sent.push(items); return items; },
+    saveCatalog: async (items, creates) => { sent.push(mergeCatalogItems([], items, creates)); },
   };
   await store.queueCatalog([
     { id: 'food', name: 'Food', emoji: '🍔', color: '#ff0000', defaultAmount: 500, order: 0, archived: false },
-  ]);
+  ], { create: true });
   await store.queueCatalog([
     { id: 'food', name: 'Food', emoji: '🍔', color: '#ff0000', defaultAmount: 750, order: 0, archived: false },
   ]);
@@ -237,8 +237,8 @@ test('catalog sync rejects names already saved by another device and keeps the e
   const store = new SharedStore(project);
   await store.loadLocal();
   let server = [{ id: 'remote-food', name: 'Food', archived: true }];
-  store.client = { saveCatalog: async (items) => { server = mergeCatalogItems(server, items); return server; } };
-  await store.queueCatalog([{ id: 'local-food', name: '  fOoD  ' }]);
+  store.client = { saveCatalog: async (items, creates) => { server = mergeCatalogItems(server, items, creates); } };
+  await store.queueCatalog([{ id: 'local-food', name: '  fOoD  ' }], { create: true });
   await assert.rejects(store.flushCatalog(), /already exists in Firebase/);
   assert.deepEqual(server.map((item) => item.id), ['remote-food']);
   assert.equal(store.pendingCatalog.length, 1);
@@ -250,8 +250,54 @@ test('catalog sync rejects names already saved by another device and keeps the e
 
 test('catalog sync allows edits to the same item but rejects duplicate names in a batch', () => {
   const food = { id: 'food', name: 'Food', defaultAmount: 100 };
-  assert.deepEqual(mergeCatalogItems([food], [{ ...food, defaultAmount: 500 }]), [{ ...food, defaultAmount: 500 }]);
-  assert.throws(() => mergeCatalogItems([], [food, { id: 'other', name: 'food' }]), /already exists/);
+  assert.deepEqual(mergeCatalogItems([food], [{ ...food, defaultAmount: 500 }], new Set()), [{ ...food, defaultAmount: 500 }]);
+  assert.throws(() => mergeCatalogItems([], [food, { id: 'other', name: 'food' }], new Set(['food', 'other'])), /already exists/);
+});
+
+test('a missing Firebase catalog clears both devices and a queued edit cannot recreate it', async (t) => {
+  const { rows } = storage(t, fixture());
+  const catalogKey = `catalog:${project.projectId}`;
+  const old = { id: 'old', name: 'Old item' };
+  const added = { id: 'new', name: 'New item' };
+  rows.set(catalogKey, { key: catalogKey, data: [old] });
+  const listeners = [];
+  const publish = (items) => listeners.forEach((handler) => handler(items));
+  let server = [];
+  const client = {
+    subscribeCatalogChanges(handler) { listeners.push(handler); return () => {}; },
+    saveCatalog: t.mock.fn(async (items, creates) => {
+      server = mergeCatalogItems(server, items, creates);
+      publish(server);
+    }),
+  };
+  const devices = [new SharedStore(project), new SharedStore(project)];
+  for (const device of devices) {
+    await device.loadLocal();
+    device.client = client;
+    device.subscribeCatalogChanges(() => {}, assert.fail);
+    assert.deepEqual(device.activeCatalog, [old]);
+  }
+  const [first, second] = devices;
+  await first.queueCatalog([{ ...old, name: 'Pending edit' }]);
+  publish([]);
+  assert.deepEqual(first.activeCatalog, []);
+  assert.deepEqual(second.activeCatalog, []);
+  assert.deepEqual(rows.get(catalogKey).data, []);
+  assert.equal(client.saveCatalog.mock.callCount(), 0);
+
+  await first.queueCatalog([added], { create: true });
+  assert.deepEqual(second.activeCatalog, []);
+  await first.flushCatalog();
+  assert.deepEqual(server.map(({ id }) => id), [added.id]);
+  assert.deepEqual(first.activeCatalog, second.activeCatalog);
+  assert.equal(first.pendingCatalog.length, 0);
+  const reopened = new SharedStore(project);
+  await reopened.loadLocal();
+  assert.deepEqual(reopened.activeCatalog, second.activeCatalog);
+
+  publish([]);
+  assert.deepEqual(first.activeCatalog, []);
+  assert.deepEqual(second.activeCatalog, []);
 });
 
 test('a running sprint blocks replacement; closed and naturally expired sprints allow it', async (t) => {

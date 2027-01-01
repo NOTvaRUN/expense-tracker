@@ -11,7 +11,7 @@ export class SharedStore {
     this.cached = null;
     this.pending = [];
     this.checked = false;
-    this.catalog = null;
+    this.catalog = [];
     this.pendingCatalog = [];
   }
 
@@ -22,7 +22,7 @@ export class SharedStore {
     this.pending = rows.filter((row) => row.project === this.config.projectId && row.key.startsWith('expense:'))
       .sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
     const catalogRow = rows.find((row) => row.key === `catalog:${this.config.projectId}`);
-    this.catalog = catalogRow?.data ?? null;
+    this.catalog = catalogRow?.data ?? [];
     this.pendingCatalog = rows.filter((row) => row.key?.startsWith(`catalogChange:${this.config.projectId}:`))
       .sort((a, b) => a.time - b.time);
   }
@@ -38,9 +38,18 @@ export class SharedStore {
     this.unsubscribeChanges = this.client.subscribeChanges(onChange);
   }
 
-  subscribeCatalogChanges(onChange) {
+  subscribeCatalogChanges(onChange, onError) {
     if (!this.client || this.unsubscribeCatalogChanges) return;
-    this.unsubscribeCatalogChanges = this.client.subscribeCatalogChanges(onChange);
+    this.unsubscribeCatalogChanges = this.client.subscribeCatalogChanges((items) => {
+      const save = DB.put('sync', { key: `catalog:${this.config.projectId}`, data: items });
+      this.catalog = items;
+      onChange();
+      void save.catch(onError);
+    }, (err) => {
+      this.unsubscribeCatalogChanges?.();
+      this.unsubscribeCatalogChanges = undefined;
+      onError(err);
+    });
   }
 
   unsubscribeNotifications() {
@@ -87,39 +96,38 @@ export class SharedStore {
     this.pending = this.pending.filter((e) => !keys.has(e.key));
   }
 
-  async loadCatalog() {
-    const remote = await this.client.loadCatalog();
-    if (remote) {
-      await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: remote }], []);
-      this.catalog = remote;
+  get activeCatalog() {
+    const items = new Map(this.catalog.map((item) => [item.id, item]));
+    for (const { data, create } of this.pendingCatalog) {
+      for (const item of data) {
+        if (create || items.has(item.id)) items.set(item.id, item);
+      }
     }
-    return remote;
+    return [...items.values()];
   }
 
-  async queueCatalog(items) {
-    if (!this.device) throw new Error('Firebase catalog is not connected.');
+  async queueCatalog(items, { create = false } = {}) {
     const stamp = Math.max(Date.now(), (this.pendingCatalog.at(-1)?.time ?? 0) + 1);
     const data = items.map((item, order) => ({ ...item, order: item.order ?? order, updatedAt: stamp }));
     const key = `catalogChange:${this.config.projectId}:${stamp}`;
-    await DB.put('sync', { key, project: this.config.projectId, data, time: stamp, type: 'catalog' });
-    this.pendingCatalog.push({ key, project: this.config.projectId, data, time: stamp, type: 'catalog' });
-    const catalog = new Map((this.catalog ?? []).map((item) => [item.id, item]));
-    data.forEach((item) => catalog.set(item.id, item));
-    this.catalog = [...catalog.values()];
-    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: this.catalog }], []);
+    const change = { key, project: this.config.projectId, data, time: stamp, type: 'catalog', create };
+    await DB.put('sync', change);
+    this.pendingCatalog.push(change);
   }
 
   async flushCatalog() {
-    if (!this.pendingCatalog.length) return this.catalog;
+    if (!this.pendingCatalog.length) return;
     const sent = [...this.pendingCatalog];
     const latest = new Map();
-    sent.forEach((change) => change.data.forEach((item) => latest.set(item.id, item)));
-    const saved = await this.client.saveCatalog([...latest.values()]);
+    const createdIds = new Set();
+    sent.forEach(({ data, create }) => data.forEach((item) => {
+      latest.set(item.id, item);
+      if (create) createdIds.add(item.id);
+    }));
+    await this.client.saveCatalog([...latest.values()], createdIds);
     const keys = new Set(sent.map((change) => change.key));
-    await DB.commitSync([{ key: `catalog:${this.config.projectId}`, data: saved }], [...keys]);
-    this.catalog = saved;
+    await DB.commitSync([], [...keys]);
     this.pendingCatalog = this.pendingCatalog.filter((change) => !keys.has(change.key));
-    return saved;
   }
 
   async queue(sprintId, id, expense) {

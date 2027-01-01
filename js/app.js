@@ -52,7 +52,7 @@ function parseEmoji(value) {
 
 /* ----------------------------------- state ----------------------------------- */
 const state = {
-  categories: [], sprints: [], expenses: [],
+  categories: [], localCategories: [], sprints: [], expenses: [],
   customEmojis: [],
   settings: { currency: 'INR', name: '', emoji: '', sound: true },
   viewId: null, tab: 'home', statsId: null,
@@ -118,45 +118,43 @@ async function sharedAction(work, { refreshView = true } = {}) {
   }
 }
 
-async function refreshCatalog(notify = false) {
-  if (!shared || !hasProfile()) return false;
+function useCatalog() {
+  state.categories = shared ? shared.activeCatalog : [...state.localCategories];
+  state.categories.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  dirty();
+}
+
+async function saveItemEdit(items, { create = false } = {}) {
   try {
-    const remote = await shared.loadCatalog();
-    if (remote) {
-      const ids = new Map(remote.map((item) => [item.id, item]));
-      const merged = remote.map((item) => ({ ...item }));
-      for (const local of state.categories) {
-        if (!ids.has(local.id)) merged.push({ ...local, updatedAt: local.updatedAt || Date.now() });
+    if (shared) {
+      if (!hasProfile()) throw new Error('Save your name and emoji in Settings to sync shared items.');
+      if (!create && items.some((item) => !state.categories.some((c) => c.id === item.id))) {
+        throw new Error('This item is no longer in the shared list.');
       }
-      merged.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-      await DB.putMany('categories', merged);
-      state.categories = merged;
-      shared.catalog = merged;
-      dirty();
-    } else if (state.categories.length) {
-      await shared.queueCatalog(state.categories);
-      await shared.flushCatalog();
+      await shared.queueCatalog(items, { create });
+      scheduleCatalogSync();
+    } else {
+      await DB.putMany('categories', items);
+      state.localCategories = mergeCategories(items, state.localCategories);
     }
-    render({ animate: false });
+    useCatalog();
     return true;
   } catch (err) {
-    toast(`Could not sync item catalog: ${errorText(err)}`, { type: 'warn', duration: 5000 });
+    toast(`Could not save items: ${errorText(err)}`, { type: 'warn', duration: 5000 });
     return false;
   }
 }
 
-async function persistSharedCatalog(items) {
-  if (!shared || !hasProfile()) return;
-  await shared.queueCatalog(items);
-  scheduleCatalogSync();
-}
-
 function scheduleCatalogSync() {
-  if (catalogTimer) clearTimeout(catalogTimer);
+  if (catalogTimer || !shared?.client || !shared.pendingCatalog.length || !navigator.onLine) return;
   catalogTimer = setTimeout(async () => {
     catalogTimer = undefined;
     if (sharedBusy) return scheduleCatalogSync();
-    await sharedAction(async () => { await shared.flushCatalog(); });
+    if (!navigator.onLine) return;
+    await sharedAction(async () => {
+      await shared.flushCatalog();
+      useCatalog();
+    });
   }, 5000);
 }
 
@@ -182,25 +180,12 @@ async function refreshShared() {
         },
       });
     });
-    shared.subscribeCatalogChanges((change) => {
-      if (!change || change.error || change.actor === shared.device) return;
-      if (shared.catalogRevision === change.revision) return;
-      shared.catalogRevision = change.revision;
-      let cancelled = false;
-      toast('The shared item list was updated. It will sync automatically', {
-        type: 'info',
-        action: 'Cancel',
-        duration: 8000,
-        onAction: () => { cancelled = true; },
-        onClose: () => {
-          if (!cancelled) setTimeout(() => {
-            if (shared) void sharedAction(() => refreshCatalog(true), { refreshView: false });
-          }, 300);
-        },
-      });
-    });
+    shared.subscribeCatalogChanges(() => {
+      useCatalog();
+      if (!sharedBusy) render({ animate: false });
+    }, (err) => toast(`Could not sync item catalog: ${errorText(err)}`, { type: 'warn', duration: 5000 }));
+    scheduleCatalogSync();
     await shared.refresh();
-    await refreshCatalog(false);
     addSharedToState();
   });
   if (ok && !shared.hasNewSprint && shared.pending.length) scheduleSync();
@@ -248,7 +233,7 @@ const money = (n) => nf.format(n);
 const moneyC = (n) => nfCompact.format(n);
 
 async function load() {
-  [state.categories, state.sprints, state.expenses] = await Promise.all([DB.all('categories'), DB.all('sprints'), DB.all('expenses')]);
+  [state.localCategories, state.sprints, state.expenses] = await Promise.all([DB.all('categories'), DB.all('sprints'), DB.all('expenses')]);
   state.settings = { ...state.settings, ...(await DB.getMeta('settings', {})) };
   setSound(state.settings.sound !== false);
   state.seenBadges = await DB.getMeta('badges', []);
@@ -259,11 +244,10 @@ async function load() {
       .map(([emoji, name], i) => ({ id: uid(), emoji, name, color: PALETTE[i], defaultAmount: 0, order: i, archived: false }));
     await DB.putMany('categories', seed);
     await DB.setMeta('seeded', true);
-    state.categories = seed;
+    state.localCategories = seed;
   }
-  state.categories.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  useCatalog();
   addSharedToState();
-  dirty();
   setupMoney();
 }
 
@@ -279,7 +263,8 @@ const STATUS_LABEL = { active: 'Live', upcoming: 'Upcoming', completed: 'Complet
 const sprintById = (id) => state.sprints.find((s) => s.id === id);
 const sprintCategories = (sprintId) => isShared(sprintId) ? shared.cached.categories : sprintById(sprintId)?.historyCategories;
 const catById = (id, sprintId) => sprintCategories(sprintId)?.find((c) => c.id === id)
-  || state.categories.find((c) => c.id === id) || { id, name: 'Deleted item', emoji: '❔', color: '#777777', archived: true };
+  || state.categories.find((c) => c.id === id) || state.localCategories.find((c) => c.id === id)
+  || { id, name: 'Deleted item', emoji: '❔', color: '#777777', archived: true };
 const mergeCategories = (primary, extra = []) => [...new Map([...extra, ...primary].map((c) => [c.id, c])).values()];
 const sprintsAsc = () => [...state.sprints].sort((a, b) => a.start.localeCompare(b.start));
 const sprintsDesc = () => sprintsAsc().reverse();
@@ -1018,7 +1003,7 @@ function expenseSheet({ id = null, catId = null, unplanned = false, title = '' }
   if (cloud && shared.hasNewSprint) return toast('Open the new shared sprint before logging another expense', { type: 'warn' });
   const st = stats(sprint);
   const planned = st.items.map((i) => i.cat);
-  let cats = [...planned, ...(cloud ? shared.cached.categories : state.categories)
+  let cats = [...planned, ...state.categories
     .filter((c) => !c.archived && !planned.some((p) => p.id === c.id))];
   const expenseCategory = (id) => catById(id, sprint.id);
   if (ex && !ex.unplanned && !cats.find((c) => c.id === ex.categoryId)) cats.push(expenseCategory(ex.categoryId));
@@ -1256,14 +1241,14 @@ function unplannedGroupSheet(key) {
 }
 
 // Turn a recurring unplanned title into a planned item: create the global item if needed, then open the plan editor.
-function planUnplanned(key) {
+async function planUnplanned(key) {
   const h = unplannedHistory().find((r) => r.key === key);
   if (!h) return;
   const existing = state.categories.find((c) => c.name.trim().toLowerCase() === key);
   const s = viewSprint();
   const amount = Math.ceil(h.avg);
   if (existing) {
-    if (existing.archived) { existing.archived = false; DB.put('categories', existing); persistSharedCatalog([existing]); dirty(); }
+    if (existing.archived && !(await saveItemEdit([{ ...existing, archived: false }]))) return;
     toast(`Pre-filled ${esc(existing.emoji)} ${esc(existing.name)} with its average ${money(amount)} — adjust and save`);
     return sprintSheet(s, { prefill: { [existing.id]: amount } });
   }
@@ -1296,7 +1281,7 @@ function sprintSheet(sprint = null, { template = null, prefill = {}, cloud = isS
   }
   Object.entries(prefill).forEach(([id, amount]) => { if (!alloc[id]) alloc[id] = amount; });
   const referenceSprint = (sprint || template || latest)?.id;
-  const catalog = mergeCategories(cloud ? state.categories : sprintCategories(referenceSprint) || [], cloud ? shared.cached?.categories : state.categories);
+  const catalog = mergeCategories(state.categories, (sprintCategories(referenceSprint) || []).filter((c) => alloc[c.id]));
   const rowsCats = [...catalog.filter((c) => !c.archived || alloc[c.id]), ...Object.keys(alloc)
     .filter((id) => !catalog.some((c) => c.id === id)).map((id) => catById(id, referenceSprint))];
   const others = sprintsDesc().filter((s) => s.id !== sprint?.id);
@@ -1444,14 +1429,10 @@ function sprintSheet(sprint = null, { template = null, prefill = {}, cloud = isS
 
 async function saveDefaults(allocations) {
   const m = {}; allocations.forEach((a) => { m[a.categoryId] = a.amount; });
-  const local = await DB.all('categories');
-  const changed = local.filter((c) => !c.archived && c.defaultAmount !== (m[c.id] || 0));
-  changed.forEach((c) => { c.defaultAmount = m[c.id] || 0; });
-  if (!changed.length) return;
-  await DB.putMany('categories', changed);
-  const defaults = new Map(changed.map((c) => [c.id, c.defaultAmount]));
-  state.categories.forEach((c) => { if (defaults.has(c.id)) c.defaultAmount = defaults.get(c.id); });
-  await persistSharedCatalog(changed);
+  const changed = state.categories.filter((c) => !c.archived && c.defaultAmount !== (m[c.id] || 0))
+    .map((c) => ({ ...c, defaultAmount: m[c.id] || 0 }));
+  if (changed.length) return saveItemEdit(changed);
+  return true;
 }
 
 async function saveSharedSprint(sprint) {
@@ -1471,7 +1452,8 @@ async function saveSharedSprint(sprint) {
     if (isShared(sprint.id)) {
       shared.active.expenses.forEach((e) => { if (e.categoryId) referenced.add(e.categoryId); });
     }
-    const categories = mergeCategories(state.categories, shared.catalog || shared.cached?.categories).filter((c) => !c.archived || referenced.has(c.id));
+    const categories = mergeCategories(state.categories, shared.cached?.categories.filter((c) => referenced.has(c.id)))
+      .filter((c) => !c.archived || referenced.has(c.id));
     const { current, previous } = await shared.client.saveSprint({ sprint, categories, currency: state.settings.currency }, shared.cached?.sprint.id ?? null);
     shared.remote = current;
     if (shared.hasNewSprint) await shared.viewNew(previous);
@@ -1510,7 +1492,7 @@ function sprintMenu(id) {
       if (m === 'edit') sprintSheet(s);
       if (m === 'dup') sprintSheet(null, { template: s });
       if (m === 'apply') applyPlanSheet(s);
-      if (m === 'defaults') { await saveDefaults(s.allocations || []); dirty(); render({ animate: false }); toast('Item defaults updated 📌', { type: 'success' }); }
+      if (m === 'defaults' && await saveDefaults(s.allocations || [])) { render({ animate: false }); toast('Item defaults updated 📌', { type: 'success' }); }
       if (m === 'del') {
         if (!(await confirmSheet({ title: 'Delete sprint?', message: `“${esc(s.name)}” and its ${ex} expense(s) will be permanently removed.`, ok: 'Delete', danger: true }))) return;
         await DB.deleteSprint(id);
@@ -1758,26 +1740,25 @@ function categorySheet(cat = null, onSaved = null, preset = {}) {
         }
         if (state.categories.some((c) => c.id !== cat?.id && catalogNameKey(c.name) === catalogNameKey(name))) return toast('An item with that name already exists', { type: 'warn' });
         const rec = { ...(cat || { id: uid(), order: state.categories.length, archived: false }), name, emoji: icon, color, defaultAmount: num($('#c-def', el).value) };
-        await DB.put('categories', rec);
-        if (cat) Object.assign(cat, rec); else state.categories.push(rec);
-        await persistSharedCatalog([rec]);
-        dirty(); close(); render({ animate: false });
+        const button = $('#c-save', el);
+        button.disabled = true;
+        const saved = await saveItemEdit([rec], { create: !editing });
+        button.disabled = false;
+        if (!saved) return;
+        close(); render({ animate: false });
         toast(editing ? 'Item saved' : `${esc(icon)} ${esc(name)} added`, { type: 'success' });
-        onSaved?.(cat || rec);
+        onSaved?.(rec);
       };
       $('#c-arch', el)?.addEventListener('click', async () => {
-        cat.archived = !cat.archived;
-        await DB.put('categories', cat);
-        await persistSharedCatalog([cat]);
-        dirty(); close(); render({ animate: false });
-        toast(cat.archived ? 'Item archived' : 'Item restored');
+        const archived = !cat.archived;
+        if (!(await saveItemEdit([{ ...cat, archived }]))) return;
+        close(); render({ animate: false });
+        toast(archived ? 'Item archived' : 'Item restored');
       });
       $('#c-del', el)?.addEventListener('click', async () => {
         if (!(await confirmSheet({ title: 'Delete item?', message: `“${esc(cat.name)}” will be removed from your global list.`, ok: 'Delete', danger: true }))) return;
-        cat.archived = true;
-        await DB.put('categories', cat);
-        await persistSharedCatalog([cat]);
-        dirty(); close(); render({ animate: false }); toast('Item deleted');
+        if (!(await saveItemEdit([{ ...cat, archived: true }]))) return;
+        close(); render({ animate: false }); toast('Item deleted');
       });
     },
   });
@@ -2345,6 +2326,7 @@ function hideSplash() {
     if (config) {
       shared = new SharedStore(parseFirebaseConfig(config));
       await shared.loadLocal();
+      useCatalog();
       addSharedToState();
       if (shared.active?.currency === state.settings.currency) state.viewId = shared.active.sprint.id;
     }
